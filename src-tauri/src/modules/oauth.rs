@@ -223,9 +223,16 @@ pub async fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
 pub async fn ensure_fresh_token(
     current_token: &crate::models::TokenData,
 ) -> Result<crate::models::TokenData, String> {
+    ensure_fresh_token_with_lead(current_token, 300).await
+}
+
+pub(crate) async fn ensure_fresh_token_with_lead(
+    current_token: &crate::models::TokenData,
+    lead_seconds: i64,
+) -> Result<crate::models::TokenData, String> {
     let now = chrono::Local::now().timestamp();
 
-    if current_token.expiry_timestamp > now + 300 {
+    if current_token.expiry_timestamp > now + lead_seconds {
         return Ok(current_token.clone());
     }
 
@@ -238,7 +245,10 @@ pub async fn ensure_fresh_token(
 
     let mut token = crate::models::TokenData::new(
         response.access_token,
-        current_token.refresh_token.clone(),
+        response
+            .refresh_token
+            .filter(|token| !token.trim().is_empty())
+            .unwrap_or_else(|| current_token.refresh_token.clone()),
         response.expires_in,
         current_token.email.clone(),
         current_token.project_id.clone(),

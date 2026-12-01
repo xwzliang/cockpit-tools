@@ -1260,28 +1260,58 @@ pub fn build_antigravity_projection_bundle(
 const MACOS_KEYCHAIN_GUI_SCRIPT: &str = r#"
 if [ "$(uname -s)" = "Darwin" ]; then
   # SSH has a different security session; always write in the desktop session.
-  python3 - '__PAYLOAD__' <<'KEYCHAIN_GUI_PY'
+  keyring_status=0
+  python3 - '__PAYLOAD__' "${previous_snapshot:-}" <<'KEYCHAIN_GUI_PY' || keyring_status=$?
 import os,sys,time,tempfile,pathlib,plistlib,subprocess,shutil,uuid,json
 with tempfile.TemporaryDirectory(prefix='cockpit-keychain-') as root:
     folder=pathlib.Path(root)
     label='com.cockpit.antigravity-auth.' + str(uuid.uuid4())
     runner=folder/'runner.py'
-    runner.write_text(r'''import subprocess,sys,pathlib,json
-args=sys.argv[2:]
-# Match the local macOS switch: replace the item rather than modifying its ACL.
-subprocess.run([args[0],"delete-generic-password","-s","gemini","-a","antigravity"],capture_output=True,text=True)
+    runner.write_text(r'''import subprocess,sys,pathlib,json,base64
+args=sys.argv[3:]
+previous=sys.argv[2]
+result_file=pathlib.Path(sys.argv[1])
+lookup=[args[0],"find-generic-password","-s","gemini","-a","antigravity","-w"]
+def write_result(code,error):
+    pending=result_file.with_suffix('.tmp')
+    pending.write_text(json.dumps({"code":code,"error":error}))
+    pending.replace(result_file)
+if previous:
+    sys.path.insert(0,str(pathlib.Path(previous).parent))
+    from antigravity_ssh_refresh import SKIPPED, may_refresh_keyring
+    current=subprocess.run(lookup,capture_output=True,text=True)
+    if current.returncode not in (0, 44):
+        write_result(1,"Could not read the remote Keychain item")
+        sys.exit(0)
+    prefix="go-keyring-base64:"
+    incoming=base64.b64decode(args[args.index("-w")+1][len(prefix):])
+    stored=current.stdout.strip()
+    try:
+        if stored.startswith(prefix):
+            stored=base64.b64decode(stored[len(prefix):],validate=True)
+    except ValueError:
+        stored=b""
+    if current.returncode or not may_refresh_keyring(stored,pathlib.Path(previous).read_bytes(),incoming):
+        write_result(SKIPPED,"")
+        sys.exit(0)
+    # Change the password in place so a failed renewal cannot remove the login.
+    args.insert(2,"-U")
+    args.remove("-A")
+else:
+    # Account switches replace the item to match the local macOS switch ACL.
+    subprocess.run([args[0],"delete-generic-password","-s","gemini","-a","antigravity"],capture_output=True,text=True)
 result=subprocess.run(args,capture_output=True,text=True)
 code,error=result.returncode,result.stderr
 if code == 0:
-    readback=subprocess.run([args[0],"find-generic-password","-s","gemini","-a","antigravity","-w"],capture_output=True,text=True)
+    readback=subprocess.run(lookup,capture_output=True,text=True)
     if readback.returncode or readback.stdout.rstrip("\n") != args[args.index("-w")+1]:
         code,error=1,"Keychain read-back did not match the synced credential"
-pathlib.Path(sys.argv[1]).write_text(json.dumps({"code":code,"error":error}))
+write_result(code,error)
 sys.exit(code)
 ''')
     runner.chmod(0o700)
     result=folder/'result'
-    program=[sys.executable,str(runner),str(result),shutil.which('security') or '/usr/bin/security',
+    program=[sys.executable,str(runner),str(result),sys.argv[2],shutil.which('security') or '/usr/bin/security',
         'add-generic-password','-s','gemini','-a','antigravity','-w','go-keyring-base64:'+sys.argv[1],'-A']
     plist=folder/'job.plist'
     plist.write_bytes(plistlib.dumps(dict(Label=label,ProgramArguments=program,RunAtLoad=True,
@@ -1297,17 +1327,29 @@ sys.exit(code)
         if not result.exists():
             raise SystemExit('macos_keychain_gui_write_timeout: desktop credential writer did not finish; check for a Keychain permission prompt on the remote Mac')
         status=json.loads(result.read_text())
+        if status['code']==10 and sys.argv[2]:
+            raise SystemExit(10)
         if status['code']!=0:
             raise SystemExit('macos_keychain_gui_write_failed: '+status['error'].replace('go-keyring-base64:'+sys.argv[1], '[redacted]').strip())
     finally:
         subprocess.run(['launchctl','bootout',domain+'/'+label],capture_output=True)
 KEYCHAIN_GUI_PY
+  if [ "$keyring_status" -eq 10 ]; then
+    printf 'cockpit-antigravity-refresh-skipped\n'
+    exit 0
+  fi
+  [ "$keyring_status" -eq 0 ] || exit "$keyring_status"
 fi
 "#;
 
-fn build_antigravity_upload_script(bundle: &AntigravityAccountProjectionBundle) -> String {
+fn build_antigravity_upload_script(
+    bundle: &AntigravityAccountProjectionBundle,
+    previous_hash: Option<&str>,
+) -> String {
     let mut payload = String::new();
-    for file in &bundle.files {
+    for file in bundle.files.iter().filter(|file| {
+        previous_hash.is_none() || file.relative_path == "jetski-standalone-oauth-token"
+    }) {
         payload.push_str(&format!(
             "{}\t{:o}\t{}\t{}\n",
             file.relative_path,
@@ -1317,6 +1359,22 @@ fn build_antigravity_upload_script(bundle: &AntigravityAccountProjectionBundle) 
         ));
     }
     let keyring_payload_b64 = STANDARD.encode(bundle.keyring_payload.as_bytes());
+    let refresh_check = previous_hash.map_or_else(String::new, |hash| {
+        let account_id = STANDARD.encode(&bundle.account_id);
+        let hash = crate::modules::codex_ssh::shell_single_quote(hash);
+        let helper = include_str!("antigravity_ssh_refresh.py");
+        format!(
+            r#"
+previous_snapshot="$tmp_dir/previous"
+cat > "$tmp_dir/antigravity_ssh_refresh.py" <<'__COCKPIT_REFRESH_CHECK__'
+{helper}
+__COCKPIT_REFRESH_CHECK__
+refresh_status=0
+python3 "$tmp_dir/antigravity_ssh_refresh.py" snapshot "$antigravity_home" '{account_id}' {hash} "$payload_file" > "$previous_snapshot" || refresh_status=$?
+check_refresh_status "$refresh_status"
+"#
+        )
+    });
 
     let linux_keyring_script = include_str!("antigravity_ssh_keyring.py");
     let script = format!(
@@ -1334,6 +1392,21 @@ rm -rf "$tmp_dir"
 mkdir -p "$tmp_dir"
 cleanup() {{ rm -rf "$tmp_dir"; }}
 trap cleanup EXIT INT TERM
+payload_file="$tmp_dir/keyring-payload"
+if ! printf '%s' '{keyring_payload_b64}' | base64 -d > "$payload_file" 2>/dev/null; then
+  printf '%s' '{keyring_payload_b64}' | base64 -D > "$payload_file"
+fi
+previous_snapshot=""
+check_refresh_status() {{
+  if [ "$1" -eq 10 ]; then
+    printf 'cockpit-antigravity-refresh-skipped\n'
+    exit 0
+  fi
+  [ "$1" -eq 0 ] || exit "$1"
+}}
+{refresh_check}
+
+install_projection() {{
 cat <<'__COCKPIT_ANTIGRAVITY_PAYLOAD__' | while IFS='	' read -r rel mode expected encoded; do
 {payload}__COCKPIT_ANTIGRAVITY_PAYLOAD__
   [ -n "$rel" ] || continue
@@ -1361,6 +1434,11 @@ cat <<'__COCKPIT_ANTIGRAVITY_PAYLOAD__' | while IFS='	' read -r rel mode expecte
   fi
   printf '%s\t%s\n' "$rel" "$actual"
 done
+}}
+
+if [ -z "$previous_snapshot" ]; then
+  install_projection
+fi
 
 __COCKPIT_MACOS_KEYCHAIN__
 
@@ -1371,14 +1449,24 @@ if [ "$(uname -s)" = Linux ]; then
     exit 6
   fi
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$USER_BUS"
-  payload_file="$tmp_dir/keyring-payload"
-  printf '%s' '{keyring_payload_b64}' | base64 -d > "$payload_file"
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import dbus' 2>/dev/null; then
     cat > "$tmp_dir/keyring.py" <<'__COCKPIT_LINUX_KEYRING__'
 {linux_keyring_script}
 __COCKPIT_LINUX_KEYRING__
-    python3 "$tmp_dir/keyring.py" < "$payload_file"
+    if [ -n "$previous_snapshot" ]; then
+      keyring_status=0
+      python3 "$tmp_dir/keyring.py" "$previous_snapshot" < "$payload_file" || keyring_status=$?
+      check_refresh_status "$keyring_status"
+    else
+      python3 "$tmp_dir/keyring.py" < "$payload_file"
+    fi
   elif command -v secret-tool >/dev/null 2>&1; then
+    if [ -n "$previous_snapshot" ]; then
+      secret-tool lookup service gemini username antigravity > "$tmp_dir/existing-keyring" || check_refresh_status 10
+      keyring_status=0
+      python3 "$tmp_dir/antigravity_ssh_refresh.py" keyring "$tmp_dir/existing-keyring" "$previous_snapshot" "$payload_file" || keyring_status=$?
+      check_refresh_status "$keyring_status"
+    fi
     secret-tool store --label=gemini service gemini username antigravity < "$payload_file"
     if [ "$(secret-tool lookup service gemini username antigravity)" != "$(cat "$payload_file")" ]; then
       printf 'Linux keyring read-back did not match the synced credential.\n' >&2
@@ -1388,6 +1476,14 @@ __COCKPIT_LINUX_KEYRING__
     printf 'Linux keyring sync needs python3-dbus or secret-tool on the remote host.\n' >&2
     exit 6
   fi
+fi
+
+if [ -n "$previous_snapshot" ]; then
+  if ! cmp -s "$antigravity_home/jetski-standalone-oauth-token" "$previous_snapshot"; then
+    check_refresh_status 10
+  fi
+  install_projection
+  exit 0
 fi
 
 # Ensure agy CLI wrapper is in place so SSH terminals can access keyring auth
@@ -1420,8 +1516,9 @@ done
 async fn upload_and_verify_antigravity_bundle(
     server: &SshServer,
     bundle: &AntigravityAccountProjectionBundle,
-) -> Result<(), String> {
-    let script = build_antigravity_upload_script(bundle);
+    previous_hash: Option<&str>,
+) -> Result<bool, String> {
+    let script = build_antigravity_upload_script(bundle, previous_hash);
     let output = run_ssh(
         server,
         SYNC_TIMEOUT_SECS,
@@ -1431,7 +1528,14 @@ async fn upload_and_verify_antigravity_bundle(
     .await
     .map_err(|e| format!("ssh_remote_write_failed: {}", sanitize_error(e)))?;
 
-    for file in &bundle.files {
+    if previous_hash.is_some()
+        && output.lines().any(|line| line.trim() == "cockpit-antigravity-refresh-skipped")
+    {
+        return Ok(false);
+    }
+    for file in bundle.files.iter().filter(|file| {
+        previous_hash.is_none() || file.relative_path == "jetski-standalone-oauth-token"
+    }) {
         let verified = output
             .lines()
             .any(|line| line == format!("{}\t{}", file.relative_path, file.sha256));
@@ -1442,7 +1546,7 @@ async fn upload_and_verify_antigravity_bundle(
             ));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn result_from_antigravity_status(
@@ -1649,7 +1753,7 @@ async fn sync_antigravity_account_to_server(
         let prepared = account::prepare_account_for_injection(&account.id).await?;
         let bundle = build_antigravity_projection_bundle(&prepared)
             .map_err(|e| format!("antigravity_bundle_failed: {}", sanitize_error(e)))?;
-        upload_and_verify_antigravity_bundle(&server, &bundle).await?;
+        upload_and_verify_antigravity_bundle(&server, &bundle, None).await?;
         reload_remote_antigravity_server(&server).await?;
         Ok::<_, String>(bundle)
     }
@@ -1781,8 +1885,85 @@ fn independent_antigravity(server: &SshServer) -> bool {
 }
 
 fn antigravity_account_allowed(server: &SshServer, account: &Account) -> bool {
-    !account.disabled && !server.antigravity_account_policy.as_ref().is_some_and(|policy|
-        policy.excluded_account_ids.contains(&account.id))
+    !account.disabled && !antigravity_account_excluded(server, &account.id)
+}
+
+fn antigravity_account_excluded(server: &SshServer, account_id: &str) -> bool {
+    server.antigravity_account_policy.as_ref().is_some_and(|policy| {
+        policy.excluded_account_ids.iter().any(|excluded| excluded == account_id)
+    })
+}
+
+/// Renew the login already synced to each enabled host, independent of quota or pool mode.
+pub(crate) async fn refresh_synced_antigravity_credentials(
+    lead_seconds: i64,
+) -> Result<Vec<SshAntigravitySyncResult>, String> {
+    let Ok(_guard) = ANTIGRAVITY_SYNC_LOCK.try_lock() else {
+        return Ok(Vec::new());
+    };
+    let store = load_store()?;
+    let mut accounts = std::collections::HashMap::new();
+    let mut results = Vec::new();
+    for server in store.servers.iter().filter(|server| server.sync_on_antigravity_switch) {
+        let Some(previous) = server.last_antigravity_sync.as_ref().filter(|status| status.verified) else {
+            continue;
+        };
+        if antigravity_account_excluded(server, &previous.account_id) {
+            continue;
+        }
+        use std::collections::hash_map::Entry;
+        let bundle = match accounts.entry(previous.account_id.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let result = prepare_antigravity_ssh_renewal(&previous.account_id, lead_seconds).await;
+                if let Err(error) = &result {
+                    logger::log_warn(&format!("[Antigravity SSH] Renewing {} failed: {}",
+                        previous.account_id, sanitize_error(error)));
+                }
+                entry.insert(result)
+            }
+        };
+        let Ok(Some(bundle)) = bundle else { continue; };
+        if bundle.bundle_hash == previous.bundle_hash {
+            continue;
+        }
+        match sync_antigravity_ssh_renewal(server, bundle, previous).await {
+            Ok(Some(result)) => results.push(result),
+            Ok(None) => {}
+            Err(error) => logger::log_warn(&format!("[Antigravity SSH] Updating {} failed: {}",
+                server.id, sanitize_error(error))),
+        }
+    }
+    Ok(results)
+}
+
+async fn prepare_antigravity_ssh_renewal(
+    account_id: &str,
+    lead_seconds: i64,
+) -> Result<Option<AntigravityAccountProjectionBundle>, String> {
+    let account = account::refresh_account_token_for_ssh(account_id, lead_seconds).await?;
+    if account.disabled || account.pending_oauth || account.token.access_token.trim().is_empty()
+        || account.token.refresh_token.trim().is_empty() || account.token.expiry_timestamp <= now_timestamp()
+    {
+        return Ok(None);
+    }
+    build_antigravity_projection_bundle(&account).map(Some)
+}
+
+async fn sync_antigravity_ssh_renewal(
+    server: &SshServer,
+    bundle: &AntigravityAccountProjectionBundle,
+    previous: &SshAntigravitySyncStatus,
+) -> Result<Option<SshAntigravitySyncResult>, String> {
+    validate_server(server)?;
+    if !upload_and_verify_antigravity_bundle(server, bundle, Some(&previous.bundle_hash)).await? {
+        return Ok(None);
+    }
+    // Remote task recovery uses synced_at as the account switch time.
+    persist_antigravity_sync_status(&server.id, SshAntigravitySyncStatus {
+        bundle_hash: bundle.bundle_hash.clone(),
+        ..previous.clone()
+    }).map(Some)
 }
 
 fn select_remote_antigravity_account<'a>(server: &SshServer, accounts: &'a [Account]) -> Option<&'a Account> {
@@ -2015,7 +2196,8 @@ mod tests {
     #[test]
     fn macos_keychain_generated_gui_writer_is_valid_python() {
         use std::io::Write;
-        let helper = MACOS_KEYCHAIN_GUI_SCRIPT.split("<<'KEYCHAIN_GUI_PY'\n").nth(1).unwrap()
+        let helper = MACOS_KEYCHAIN_GUI_SCRIPT.split_once("<<'KEYCHAIN_GUI_PY'").unwrap().1
+            .split_once('\n').unwrap().1
             .split("\nKEYCHAIN_GUI_PY").next().unwrap();
         let validation = r#"
 import ast,sys
@@ -2090,7 +2272,7 @@ compile(writers[0], 'generated-keychain-writer.py', 'exec')
             "files":[{"relative_path":"jetski-standalone-oauth-token", "mode":384, "sha256":hash, "content":content}]
         })).unwrap();
         let scripts = [("codex", build_codex_upload_script(&codex), "~/.codex", "auth.json"),
-            ("antigravity", build_antigravity_upload_script(&ag), "~/.gemini", "jetski-standalone-oauth-token")];
+            ("antigravity", build_antigravity_upload_script(&ag, None), "~/.gemini", "jetski-standalone-oauth-token")];
         for (name, script, home, file) in scripts {
             if let Ok(export) = std::env::var("COCKPIT_SSH_FIXTURE_EXPORT_DIR") {
                 std::fs::create_dir_all(&export).unwrap();
@@ -2110,6 +2292,110 @@ compile(writers[0], 'generated-keychain-writer.py', 'exec')
         assert!(keychain.contains("go-keyring-base64:"));
         assert!(!dir.join("~").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_ssh_renewal_updates_the_existing_login_and_preserves_newer_credentials() {
+        use std::io::Write;
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let root = std::env::temp_dir().join(format!("ag-{}", Uuid::new_v4().simple()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [
+            ("uname", "#!/bin/sh\nprintf '%s\\n' \"$COCKPIT_TEST_PLATFORM\"\n"),
+            ("launchctl", "#!/usr/bin/python3\nimport plistlib,subprocess,sys\nif sys.argv[1]=='bootstrap':\n subprocess.run(plistlib.load(open(sys.argv[-1],'rb'))['ProgramArguments'],check=True)\n"),
+            ("security", r#"#!/bin/sh
+case "$1" in
+  find-generic-password) [ -f "$HOME/keyring" ] || exit 44; cat "$HOME/keyring" ;;
+  delete-generic-password) printf 'delete\n' >> "$HOME/keyring-operations" ;;
+  add-generic-password)
+    printf '%s\n' "$2" >> "$HOME/keyring-operations"
+    while [ "$1" != -w ]; do shift; done
+    printf '%s\n' "$2" > "$HOME/keyring" ;;
+esac
+"#),
+            ("python3", "#!/bin/sh\n[ \"$*\" != '-c import dbus' ] || exit 1\nexec /usr/bin/python3 \"$@\"\n"),
+            ("secret-tool", r#"#!/bin/sh
+case "$1" in
+  lookup) cat "$HOME/keyring" ;;
+  store) cat > "$HOME/keyring" ;;
+esac
+"#),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = root.join("bus");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
+        let mut account = remote_account("managed", 100);
+        let original = build_antigravity_projection_bundle(&account).unwrap();
+        account.token.access_token = "new-access".into();
+        account.token.refresh_token = "rotated-refresh".into();
+        account.token.expiry_timestamp += 60;
+        let renewed = build_antigravity_projection_bundle(&account).unwrap();
+        account.token.access_token = "latest-access".into();
+        account.token.expiry_timestamp += 60;
+        let latest = build_antigravity_projection_bundle(&account).unwrap();
+
+        for platform in ["Darwin", "Linux"] {
+            let home = root.join(platform);
+            std::fs::create_dir(&home).unwrap();
+            let run = |bundle, previous| {
+                let script = build_antigravity_upload_script(bundle, previous)
+                    .replace(
+                        "USER_BUS=\"/run/user/$(id -u)/bus\"",
+                        &format!("USER_BUS=\"{}\"", socket.display()),
+                    )
+                    .replace("\"/usr/local/bin\"", "\"$HOME/disabled-bin\"");
+                let mut child = std::process::Command::new("sh")
+                    .args(["-s", "--", "~/.gemini"])
+                    .env("HOME", &home)
+                    .env("COCKPIT_TEST_PLATFORM", platform)
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .spawn().unwrap();
+                child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+                let output = child.wait_with_output().unwrap();
+                assert!(output.status.success(), "{platform}: {}", String::from_utf8_lossy(&output.stderr));
+                String::from_utf8(output.stdout).unwrap()
+            };
+
+            run(&original, None);
+            let token_path = home.join(".gemini/jetski-standalone-oauth-token");
+            let marker_path = home.join(".gemini/.cockpit_antigravity_auth.json");
+            let mut marker: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+            marker["synced_at"] = 1.into();
+            let marker = marker.to_string();
+            std::fs::write(&marker_path, &marker).unwrap();
+            let output = run(&renewed, Some(original.bundle_hash.as_str()));
+            assert!(output.contains(&renewed.files[0].sha256));
+            assert_eq!(std::fs::read_to_string(&token_path).unwrap(), renewed.files[0].content);
+            assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), marker);
+            // Retry after the upload succeeded but its acknowledgment was lost.
+            assert!(run(&renewed, Some(original.bundle_hash.as_str())).contains(&renewed.files[0].sha256));
+
+            let keyring = home.join("keyring");
+            let newer_keyring = if platform == "Darwin" {
+                format!("go-keyring-base64:{}\n", STANDARD.encode(latest.keyring_payload.as_bytes()))
+            } else {
+                latest.keyring_payload.clone()
+            };
+            std::fs::write(&keyring, &newer_keyring).unwrap();
+            assert_eq!(run(&renewed, Some(original.bundle_hash.as_str())).trim(), "cockpit-antigravity-refresh-skipped");
+            assert_eq!(std::fs::read_to_string(&keyring).unwrap(), newer_keyring);
+            std::fs::remove_file(&keyring).unwrap();
+            assert_eq!(run(&latest, Some(renewed.bundle_hash.as_str())).trim(), "cockpit-antigravity-refresh-skipped");
+            assert!(!keyring.exists());
+            assert_eq!(std::fs::read_to_string(&token_path).unwrap(), renewed.files[0].content);
+            if platform == "Darwin" {
+                assert_eq!(std::fs::read_to_string(home.join("keyring-operations")).unwrap(), "delete\n-s\n-U\n-U\n");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

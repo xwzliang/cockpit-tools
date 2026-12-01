@@ -9,7 +9,7 @@ BUS_NAME = "org.freedesktop.secrets"
 PREFIX = "org.freedesktop.Secret."
 
 
-def sync_credential(payload):
+def sync_credential(payload, previous=None):
     bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
 
     def interface(path, name):
@@ -26,6 +26,14 @@ def sync_credential(payload):
     paths = collection.SearchItems(attributes)
     session = service.OpenSession("plain", dbus.String("", variant_level=1))[1]
     try:
+        if previous is not None:
+            from antigravity_ssh_refresh import SKIPPED, may_refresh_keyring
+
+            if not paths or any(
+                not may_refresh_keyring(bytes(interface(path, "Item").GetSecret(session)[2]), previous, payload)
+                for path in paths
+            ):
+                sys.exit(SKIPPED)
         secret = dbus.Struct(
             (session, dbus.ByteArray(b""), dbus.ByteArray(payload), "text/plain; charset=utf-8"),
             signature="oayays",
@@ -52,7 +60,12 @@ def sync_credential(payload):
 
 if __name__ == "__main__":
     try:
-        sync_credential(sys.stdin.buffer.read())
+        if len(sys.argv) > 1:
+            with open(sys.argv[1], "rb") as source:
+                previous = source.read()
+        else:
+            previous = None
+        sync_credential(sys.stdin.buffer.read(), previous)
     except dbus.DBusException as error:
         # D-Bus error messages can contain method arguments. Report only the error name.
         print(f"Linux keyring sync failed ({error.get_dbus_name()}). Check the remote desktop keyring.", file=sys.stderr)

@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Keep Codex SSH sign-ins current**. With Token Keeper and automatic Codex SSH sync enabled, Cockpit renews the active OAuth account before expiry and sends updated credentials to previously synced hosts. The remote host needs Python 3 and a file-backed Codex sign-in. Credential updates run without restarting remote Codex sessions.
 
+- **Keep Antigravity SSH sign-ins current**. With Auth keep-alive and automatic Antigravity SSH sync enabled, Cockpit renews the last verified account on each host before expiry. This covers follow-local and independent account pools, including when periodic quota refresh is off. Updates use the existing desktop keyring and leave the remote app running.
+
 ## [1.3.59] - 2026-09-23
 
 ### Added

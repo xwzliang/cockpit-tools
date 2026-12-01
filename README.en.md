@@ -453,6 +453,9 @@ Keep periodic quota refresh enabled in Cockpit. After quota checks, each enabled
 independent host keeps its last successfully synced account while both quota pools
 remain above its threshold, then selects an eligible non-excluded account.
 The remote pool does not depend on the local automatic-switch toggle or account scope.
+With **Auth keep-alive** enabled, Cockpit also renews the last verified sign-in
+on each host with automatic Antigravity SSH sync enabled. This works for both
+account modes and uses the existing remote desktop keyring while Antigravity runs.
 Configure the local automatic-switch account scope separately to keep the Mac mini
 on premium accounts. In Antigravity or Codex auto-switch settings, open the account
 scope picker, choose **Exclude accounts on this machine**, and check the accounts

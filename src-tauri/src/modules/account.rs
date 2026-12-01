@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -22,6 +22,8 @@ static LIST_ACCOUNTS_CACHE: std::sync::LazyLock<Mutex<Option<ListAccountsCacheEn
     std::sync::LazyLock::new(|| Mutex::new(None));
 static LIST_ACCOUNTS_LOAD_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
+static ACCOUNT_TOKEN_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 300;
 const LIST_ACCOUNTS_CACHE_TTL_MS: u64 = 800;
@@ -1979,7 +1981,6 @@ pub async fn refresh_all_quotas_logic(
     trigger: QuotaRefreshTrigger,
 ) -> Result<RefreshStats, String> {
     use futures::future::join_all;
-    use std::sync::Arc;
     use tokio::sync::Semaphore;
 
     // 自动刷新与手动单账号刷新保持相同的请求节奏，避免多个账号同时触发
@@ -2089,6 +2090,10 @@ pub async fn fetch_quota_with_fresh_token(
     use crate::error::AppError;
     use crate::modules::oauth;
 
+    let _token_guard = lock_account_token(&account.id).await;
+    if let Ok(latest) = load_account(&account.id) {
+        account.token = latest.token;
+    }
     let token = match oauth::ensure_fresh_token(&account.token).await {
         Ok(t) => t,
         Err(e) => {
@@ -2108,7 +2113,7 @@ pub async fn fetch_quota_with_fresh_token(
         }
     };
 
-    if token.access_token != account.token.access_token {
+    if token != account.token {
         account.token = token.clone();
         let _ = upsert_account(account.email.clone(), account.name.clone(), token.clone());
     }
@@ -2553,14 +2558,49 @@ pub async fn switch_account_local_no_restart(account_id: &str) -> Result<Account
     Ok(account)
 }
 
+async fn lock_account_token(account_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = ACCOUNT_TOKEN_LOCKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(account_id.to_string())
+        .or_default()
+        .clone();
+    lock.lock_owned().await
+}
+
+pub(crate) async fn refresh_account_token_for_ssh(
+    account_id: &str,
+    lead_seconds: i64,
+) -> Result<Account, String> {
+    let _token_guard = lock_account_token(account_id).await;
+    let account = load_account(account_id)?;
+    if account.disabled || account.pending_oauth || account.token.refresh_token.trim().is_empty() {
+        return Ok(account);
+    }
+    let token = modules::oauth::ensure_fresh_token_with_lead(&account.token, lead_seconds).await?;
+    if token == account.token {
+        return Ok(account);
+    }
+
+    // Re-authorization or edits to account details can finish during the request.
+    let _guard = ACCOUNT_INDEX_LOCK.lock().map_err(|e| format!("获取锁失败: {}", e))?;
+    let mut latest = load_account(account_id)?;
+    if latest.token == account.token && !latest.disabled {
+        latest.token = token;
+        save_account(&latest)?;
+    }
+    Ok(latest)
+}
+
 /// 准备账号注入：确保 Token 新鲜并补齐必要元数据后落盘
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
+    let _token_guard = lock_account_token(account_id).await;
     let mut account = load_account(account_id)?;
     let fresh_token = modules::oauth::ensure_fresh_token(&account.token)
         .await
         .map_err(|e| format!("Token 刷新失败: {}", e))?;
     let mut token_changed = false;
-    if fresh_token.access_token != account.token.access_token {
+    if fresh_token != account.token {
         modules::logger::log_info("[Account] Token 已刷新");
         account.token = fresh_token.clone();
         token_changed = true;

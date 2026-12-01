@@ -132,6 +132,7 @@ async fn run_refresh_cycle(app_handle: &AppHandle) {
     refreshed_any |= refresh_platform_if_due("workbuddy", refresh_due_workbuddy_accounts).await;
     refreshed_any |= refresh_platform_if_due("trae", refresh_due_trae_accounts).await;
     refresh_platform_if_due("codex-ssh", || sync_codex_ssh_credentials(app_handle)).await;
+    refresh_platform_if_due("antigravity-ssh", || sync_antigravity_ssh_credentials(app_handle)).await;
 
     if refreshed_any {
         let _ = crate::modules::tray::update_tray_menu(app_handle);
@@ -338,6 +339,23 @@ async fn sync_codex_ssh_credentials(app_handle: &AppHandle) -> bool {
         }
         Err(error) => {
             logger::log_warn(&format!("[TokenKeeper][Codex SSH] {error}"));
+            false
+        }
+    }
+}
+
+async fn sync_antigravity_ssh_credentials(app_handle: &AppHandle) -> bool {
+    use tauri::Emitter;
+
+    match ssh_server::refresh_synced_antigravity_credentials(TOKEN_REFRESH_LEAD_SECONDS).await {
+        Ok(results) => {
+            for result in &results {
+                let _ = app_handle.emit("antigravity:ssh-sync-result", result);
+            }
+            !results.is_empty()
+        }
+        Err(error) => {
+            logger::log_warn(&format!("[TokenKeeper][Antigravity SSH] {error}"));
             false
         }
     }
