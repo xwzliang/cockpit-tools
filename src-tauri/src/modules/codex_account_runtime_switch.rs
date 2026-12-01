@@ -1,6 +1,10 @@
 // Codex 账号模块：Managed runtime validation, injection preparation and account switching。
 // 通过 include! 保持原 modules::codex_account 作用域，完整保留私有调用关系。
 pub fn is_managed_auth_refresh_due(account: &CodexAccount) -> bool {
+    is_managed_auth_refresh_due_with_lead(account, 0)
+}
+
+fn is_managed_auth_refresh_due_with_lead(account: &CodexAccount, lead_seconds: i64) -> bool {
     if account.is_api_key_auth() || account.requires_reauth || !account_has_refresh_token(account) {
         return false;
     }
@@ -9,9 +13,22 @@ pub fn is_managed_auth_refresh_due(account: &CodexAccount) -> bool {
         return true;
     }
 
+    let now = now_timestamp();
+    if lead_seconds > 0
+        && codex_oauth::jwt_token_expiration_timestamp(account.tokens.access_token.trim())
+            .is_some_and(|expires_at| {
+                let lead = account.token_updated_at.map_or(lead_seconds, |updated_at| {
+                    lead_seconds.min(expires_at.saturating_sub(updated_at).max(0) / 2)
+                });
+                expires_at <= now + lead
+            })
+    {
+        return true;
+    }
+
     account
         .token_updated_at
-        .map(|updated_at| updated_at <= now_timestamp() - CODEX_PROACTIVE_REFRESH_INTERVAL_SECONDS)
+        .map(|updated_at| updated_at <= now - CODEX_PROACTIVE_REFRESH_INTERVAL_SECONDS + lead_seconds)
         .unwrap_or(true)
 }
 
@@ -362,9 +379,10 @@ pub async fn force_refresh_managed_account_after_observed(
         .await
 }
 
-pub async fn keepalive_managed_account(
+pub(crate) async fn keepalive_managed_account(
     account_id: &str,
     reason: &str,
+    lead_seconds: i64,
 ) -> Result<CodexAccount, String> {
     let lock = codex_token_lock_for(account_id);
     let _guard = lock.lock().await;
@@ -373,7 +391,7 @@ pub async fn keepalive_managed_account(
     if account.is_api_key_auth() || account.is_agent_identity_auth() {
         return Ok(account);
     }
-    if !is_managed_auth_refresh_due(&account) {
+    if !is_managed_auth_refresh_due_with_lead(&account, lead_seconds) {
         return Ok(account);
     }
     let Some(_file_guard) = try_acquire_codex_token_refresh_file_lock(account_id, reason).await?
@@ -407,7 +425,7 @@ pub async fn keepalive_managed_account(
             .clone()
             .unwrap_or_else(|| "账号需要重新登录".to_string()));
     }
-    if !is_managed_auth_refresh_due(&account) {
+    if !is_managed_auth_refresh_due_with_lead(&account, lead_seconds) {
         return Ok(account);
     }
 

@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use crate::modules::{
     codebuddy_account, codebuddy_cn_account, codex_account, config, cursor_account,
     github_copilot_account, grok_account, kiro_account, kiro_instance, logger, process,
-    trae_account, workbuddy_account,
+    ssh_server, trae_account, workbuddy_account,
 };
 
 const TOKEN_KEEPER_TICK_SECONDS: u64 = 60;
@@ -131,6 +131,7 @@ async fn run_refresh_cycle(app_handle: &AppHandle) {
         refresh_platform_if_due("codebuddy_cn", refresh_due_codebuddy_cn_accounts).await;
     refreshed_any |= refresh_platform_if_due("workbuddy", refresh_due_workbuddy_accounts).await;
     refreshed_any |= refresh_platform_if_due("trae", refresh_due_trae_accounts).await;
+    refresh_platform_if_due("codex-ssh", || sync_codex_ssh_credentials(app_handle)).await;
 
     if refreshed_any {
         let _ = crate::modules::tray::update_tray_menu(app_handle);
@@ -302,7 +303,7 @@ async fn refresh_due_codex_accounts() -> bool {
         }
 
         attempted_refreshes += 1;
-        match codex_account::keepalive_managed_account(&account.id, "TokenKeeper 授权保活").await
+        match codex_account::keepalive_managed_account(&account.id, "TokenKeeper 授权保活", 0).await
         {
             Ok(updated) => {
                 clear_attempt_backoff(&key);
@@ -323,6 +324,23 @@ async fn refresh_due_codex_accounts() -> bool {
     }
 
     refreshed_any
+}
+
+async fn sync_codex_ssh_credentials(app_handle: &AppHandle) -> bool {
+    use tauri::Emitter;
+
+    match ssh_server::refresh_synced_codex_credentials().await {
+        Ok(results) => {
+            for result in &results {
+                let _ = app_handle.emit("codex:ssh-sync-result", result);
+            }
+            !results.is_empty()
+        }
+        Err(error) => {
+            logger::log_warn(&format!("[TokenKeeper][Codex SSH] {error}"));
+            false
+        }
+    }
 }
 
 async fn refresh_due_cursor_accounts() -> bool {

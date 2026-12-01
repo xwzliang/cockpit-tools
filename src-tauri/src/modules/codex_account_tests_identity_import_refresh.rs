@@ -1070,7 +1070,7 @@ fn bundle_write_derives_workspace_id_from_coherent_token_pair() {
     account.account_id = Some("acc-stale-metadata".to_string());
     account.organization_id = Some("org-stale-metadata".to_string());
 
-    let resolved = super::resolve_account_for_bundle_write(Path::new("/tmp"), &account)
+    let resolved = super::resolve_account_for_bundle_write(&account)
         .expect("resolve coherent credential tuple");
 
     assert_eq!(resolved.account_id.as_deref(), Some("acc-token"));
@@ -1096,7 +1096,7 @@ fn bundle_write_rejects_mixed_workspace_token_pair() {
     }));
     let account = build_test_oauth_account(tokens);
 
-    let error = super::resolve_account_for_bundle_write(Path::new("/tmp"), &account)
+    let error = super::resolve_account_for_bundle_write(&account)
         .expect_err("mixed credential tuple must be rejected");
 
     assert!(error.contains("id_token_account_id=acc-id-token"));
@@ -3417,6 +3417,30 @@ fn access_token_only_accounts_do_not_require_proactive_refresh() {
     account.token_updated_at = Some(0);
 
     assert!(!is_managed_auth_refresh_due(&account));
+}
+
+#[test]
+fn ssh_keepalive_refreshes_before_the_regular_cadence() {
+    let mut account = CodexAccount::new(
+        "codex_ssh".to_string(),
+        "ssh@example.com".to_string(),
+        make_codex_tokens("ssh@example.com", "acc-ssh", "org-ssh", "ssh", "rt-ssh"),
+    );
+    let now = now_timestamp();
+    account.token_updated_at = Some(now - 60 * 60);
+    account.tokens.access_token = make_jwt(serde_json::json!({ "exp": now + 20 * 60 }));
+
+    assert!(!is_managed_auth_refresh_due(&account));
+    assert!(super::is_managed_auth_refresh_due_with_lead(&account, 30 * 60));
+
+    // A fresh token with a short lifetime does not trigger another rotation.
+    account.token_updated_at = Some(now);
+    assert!(!super::is_managed_auth_refresh_due_with_lead(&account, 30 * 60));
+
+    account.tokens.access_token = make_jwt(serde_json::json!({ "exp": now + 60 * 60 }));
+    account.token_updated_at = Some(now - super::CODEX_PROACTIVE_REFRESH_INTERVAL_SECONDS + 60);
+    assert!(!is_managed_auth_refresh_due(&account));
+    assert!(super::is_managed_auth_refresh_due_with_lead(&account, 30 * 60));
 }
 
 #[test]

@@ -25,6 +25,8 @@ const TEST_COMMAND_TIMEOUT_SECS: u64 = 20;
 const SYNC_TIMEOUT_SECS: u64 = 45;
 /// 远端 app-server reload 墙钟超时；失败必须反映在同步结果中。
 const APP_SERVER_RELOAD_TIMEOUT_SECS: u64 = 20;
+const CODEX_SSH_REFRESH_LEAD_SECONDS: i64 = 30 * 60;
+static CODEX_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshServerList {
@@ -1004,6 +1006,7 @@ async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> Ss
 pub async fn sync_current_account_to_server(
     server_id: Option<String>,
 ) -> Result<SshCodexSyncResult, String> {
+    let _guard = CODEX_SYNC_LOCK.lock().await;
     let account = codex_account::get_current_account()
         .ok_or_else(|| "codex_bundle_failed: no current Codex account".to_string())?;
     let store = load_store()?;
@@ -1032,6 +1035,7 @@ fn codex_sync_targets(store: &SshServerStore) -> Vec<SshServer> {
 pub async fn sync_enabled_servers_after_codex_switch(
     account: &CodexAccount,
 ) -> Vec<SshCodexSyncResult> {
+    let _guard = CODEX_SYNC_LOCK.lock().await;
     let store = match load_store() {
         Ok(store) => store,
         Err(error) => {
@@ -1039,13 +1043,112 @@ pub async fn sync_enabled_servers_after_codex_switch(
             return Vec::new();
         }
     };
+    let account = codex_account::load_account(&account.id).unwrap_or_else(|| account.clone());
     let mut results = Vec::new();
     // Persist each result sequentially: concurrent store read/modify/write cycles
     // could overwrite another host's status. A failed host does not stop others.
     for server in codex_sync_targets(&store) {
-        results.push(sync_account_to_server(server, account).await);
+        results.push(sync_account_to_server(server, &account).await);
     }
     results
+}
+
+fn verified_codex_sync(server: &SshServer) -> Option<&SshCodexSyncStatus> {
+    server
+        .last_sync
+        .as_ref()
+        .filter(|status| server.sync_on_codex_switch && status.verified)
+}
+
+/// Distribute rotations from TokenKeeper, manual refresh or quota recovery to
+/// hosts already using the same OAuth account. Explicit sync handles account changes.
+pub(crate) async fn refresh_synced_codex_credentials() -> Result<Vec<SshCodexSyncResult>, String> {
+    let _guard = CODEX_SYNC_LOCK.lock().await;
+    let store = load_store()?;
+    let synced_servers = store
+        .servers
+        .iter()
+        .filter_map(|server| verified_codex_sync(server).map(|status| (server, status)));
+    if synced_servers.clone().next().is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(account) = codex_account::get_current_account() else {
+        return Ok(Vec::new());
+    };
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+        || !codex_account::account_has_refresh_token(&account)
+        || !synced_servers
+            .clone()
+            .any(|(_, status)| status.account_id == account.id)
+    {
+        return Ok(Vec::new());
+    }
+
+    let account = codex_account::keepalive_managed_account(
+        &account.id,
+        "TokenKeeper SSH 授权保活",
+        CODEX_SSH_REFRESH_LEAD_SECONDS,
+    )
+    .await?;
+    if account.requires_reauth
+        || crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token)
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::new();
+    let targets = synced_servers.filter(|(_, status)| {
+        status.account_id == account.id && status.token_generation < account.token_generation
+    });
+    for (server, _) in targets {
+        match update_remote_codex_credentials(server, &account).await {
+            Ok(Some(result)) => results.push(result),
+            Ok(None) => {}
+            Err(error) => logger::log_warn(&format!(
+                "[Codex SSH] 更新远端凭据失败: server_id={}, error={}",
+                server.id, error
+            )),
+        }
+    }
+    Ok(results)
+}
+
+async fn update_remote_codex_credentials(
+    server: &SshServer,
+    account: &CodexAccount,
+) -> Result<Option<SshCodexSyncResult>, String> {
+    validate_server(server)?;
+    let encoded = STANDARD.encode(codex_account::build_ssh_oauth_refresh_payload(account)?);
+    let script = format!("payload = {encoded:?}\n{}", include_str!("codex_ssh_refresh.py"));
+    let output = run_ssh(
+        server,
+        SYNC_TIMEOUT_SECS,
+        &["python3", "-"],
+        Some(remote_python_with_home(&script, "CODEX_HOME", &server.codex_home)),
+    )
+    .await?;
+    for line in output.lines().map(str::trim) {
+        if line == "cockpit-codex-refresh-skipped" {
+            return Ok(None);
+        }
+        if let Some(hash) = line.strip_prefix("cockpit-codex-refresh-verified ") {
+            if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                let result = persist_sync_status(&server.id, SshCodexSyncStatus {
+                    account_id: account.id.clone(),
+                    account_email: account.email.clone(),
+                    token_generation: account.token_generation,
+                    bundle_hash: hash.to_string(),
+                    synced_at: now_timestamp(),
+                    verified: true,
+                    error: None,
+                })?;
+                return Ok(Some(result));
+            }
+        }
+    }
+    Err("ssh_remote_verify_failed: missing credential verification".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -782,11 +782,7 @@ pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result
     Ok(())
 }
 
-fn resolve_account_for_bundle_write(
-    base_dir: &Path,
-    account: &CodexAccount,
-) -> Result<CodexAccount, String> {
-    let _ = base_dir;
+fn resolve_account_for_bundle_write(account: &CodexAccount) -> Result<CodexAccount, String> {
     let mut resolved = account.clone();
     if resolved.is_api_key_auth()
         || resolved.agent_identity.is_some()
@@ -822,7 +818,7 @@ pub(crate) fn write_prepared_account_bundle_to_dir(
     base_dir: &Path,
     account: &CodexAccount,
 ) -> Result<(), String> {
-    let account = resolve_account_for_bundle_write(base_dir, account)?;
+    let account = resolve_account_for_bundle_write(account)?;
     write_auth_file_to_dir(base_dir, &account)?;
     write_managed_projection_to_dir(base_dir, &account)?;
     sync_or_cleanup_managed_model_catalog_for_dir(base_dir, &account)?;
@@ -981,7 +977,7 @@ pub fn write_account_bundle_to_dir(base_dir: &Path, account: &CodexAccount) -> R
         return write_prepared_account_bundle_to_dir(base_dir, account);
     }
 
-    let account = resolve_account_for_bundle_write(base_dir, account)?;
+    let account = resolve_account_for_bundle_write(account)?;
     write_prepared_account_bundle_to_dir(base_dir, &account)
 }
 
@@ -1019,6 +1015,14 @@ fn build_bundle_hash(files: &[CodexProjectionFile]) -> String {
         hasher.update(b"\0");
     }
     format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn build_ssh_oauth_refresh_payload(account: &CodexAccount) -> Result<Vec<u8>, String> {
+    let account = resolve_account_for_bundle_write(account)?;
+    let auth = build_auth_file_value(&account)?;
+    let marker = build_managed_projection(&account);
+    serde_json::to_vec(&serde_json::json!({ "auth": auth, "marker": marker }))
+        .map_err(|error| format!("Codex SSH 凭据序列化失败: {}", error))
 }
 
 /// Build a remote projection bundle without writing host keychain secrets.
