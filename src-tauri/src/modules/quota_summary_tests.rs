@@ -64,3 +64,75 @@ fn successful_summary_preserves_actual_percentage_and_reset() {
     assert_eq!(quota.models[0].reset_time, "2099-01-01T00:00:00Z");
     assert!(!quota.quota_summary_stale);
 }
+
+#[test]
+fn claude_only_summary_recovers_both_gemini_windows() {
+    let mut summary = json!({"groups":[{"buckets":[
+        {"bucketId":"3p-5h", "remainingFraction":0.75},
+        {"bucketId":"3p-weekly", "remainingFraction":0.80},
+    ]}]});
+    let fallback = json!({"groups":[{"buckets":[
+        {"bucketId":"gemini-5h", "remainingFraction":0.0, "resetTime":"2099-01-01T05:00:00Z"},
+        {"bucketId":"gemini-weekly", "remainingFraction":0.85, "resetTime":"2099-01-07T00:00:00Z"},
+        {"bucketId":"3p-5h", "remainingFraction":1.0},
+        {"bucketId":"gemini-argon-wtu-weekly", "remainingFraction":0.99},
+    ]}]});
+
+    merge_missing_gemini_windows(&mut summary, &fallback);
+    let quota = build_quota_data_from_response(
+        QuotaResponse {
+            models: Default::default(),
+        },
+        None,
+        vec![],
+        Some(summary),
+        None,
+        None,
+    );
+    let amounts: Vec<_> = quota
+        .models
+        .iter()
+        .map(|model| (model.name.as_str(), model.percentage))
+        .collect();
+    assert_eq!(
+        amounts,
+        [
+            ("3p-5h", 75),
+            ("3p-weekly", 80),
+            ("gemini-5h", 0),
+            ("gemini-weekly", 85),
+        ]
+    );
+    assert_eq!(quota.models[2].reset_time, "2099-01-01T05:00:00Z");
+    assert!(!quota.quota_summary_stale);
+}
+
+#[test]
+fn fallback_keeps_a_measured_primary_window_and_replaces_an_unmeasured_window() {
+    let mut summary = json!({"groups":[{"buckets":[
+        {"bucketId":"gemini:5h", "remainingFraction":0.40},
+        {"bucketId":"gemini:weekly", "resetTime":"2099-01-07T00:00:00Z"},
+    ]}]});
+    let incomplete_fallback = json!({"groups":[{"buckets":[
+        {"bucketId":"gemini-5h", "remainingFraction":0.95},
+        {"bucketId":"gemini-weekly", "remainingFraction":1.0, "disabled":true},
+        {"bucketId":"gemini-weekly"},
+    ]}]});
+    let original = summary.clone();
+    merge_missing_gemini_windows(&mut summary, &incomplete_fallback);
+    assert_eq!(summary, original);
+
+    let fallback = json!({"groups":[{"buckets":[
+        {"bucketId":"gemini-5h", "remainingFraction":0.95},
+        {"bucketId":"gemini-weekly", "remainingFraction":0.85},
+    ]}]});
+    merge_missing_gemini_windows(&mut summary, &fallback);
+    let buckets: Vec<_> = quota_summary_buckets(&summary).collect();
+    assert_eq!(
+        buckets,
+        [
+            &original["groups"][0]["buckets"][0],
+            &fallback["groups"][0]["buckets"][1],
+        ]
+    );
+}

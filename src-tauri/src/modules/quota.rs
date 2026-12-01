@@ -14,6 +14,10 @@ const CLOUD_CODE_AUTOPUSH_SANDBOX_BASE_URL: &str =
 const LOAD_CODE_ASSIST_PATH: &str = "v1internal:loadCodeAssist";
 const ONBOARD_USER_PATH: &str = "v1internal:onboardUser";
 const FETCH_AVAILABLE_MODELS_PATH: &str = "v1internal:fetchAvailableModels";
+const QUOTA_SUMMARY_PATH: &str = "v1internal:retrieveUserQuotaSummary";
+const GEMINI_SUMMARY_WINDOWS: [&[&str]; 2] =
+    [&["gemini-5h", "gemini:5h"], &["gemini-weekly", "gemini:weekly"]];
+const QUOTA_SUMMARY_HUB_VERSION: &str = "2.25.0";
 const DEFAULT_ATTEMPTS: usize = 1;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 4000;
@@ -971,6 +975,99 @@ pub async fn fetch_project_metadata_with_context(
     }
 }
 
+fn quota_summary_buckets(summary: &Value) -> impl Iterator<Item = &Value> {
+    summary["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["buckets"].as_array())
+        .flatten()
+}
+
+fn matches_quota_window(bucket: &Value, ids: &[&str]) -> bool {
+    bucket["bucketId"]
+        .as_str()
+        .is_some_and(|id| ids.contains(&id))
+}
+
+fn measured_quota_window<'a>(summary: &'a Value, ids: &[&str]) -> Option<&'a Value> {
+    quota_summary_buckets(summary).find(|bucket| {
+        matches_quota_window(bucket, ids)
+            && bucket["disabled"].as_bool() != Some(true)
+            && bucket["remainingFraction"].as_f64().is_some()
+    })
+}
+
+fn merge_missing_gemini_windows(summary: &mut Value, fallback: &Value) {
+    for ids in GEMINI_SUMMARY_WINDOWS {
+        if measured_quota_window(summary, ids).is_some() {
+            continue;
+        }
+        let Some(bucket) = measured_quota_window(fallback, ids) else {
+            continue;
+        };
+        if let Some(groups) = summary["groups"].as_array_mut() {
+            // Drop unusable entries for this window before adding the measured bucket.
+            for buckets in groups
+                .iter_mut()
+                .filter_map(|group| group.get_mut("buckets")?.as_array_mut())
+            {
+                buckets.retain(|existing| !matches_quota_window(existing, ids));
+            }
+            groups.push(json!({ "buckets": [bucket] }));
+        }
+    }
+}
+
+async fn fetch_quota_summary(
+    client: &reqwest::Client,
+    base_url: &str,
+    access_token: &str,
+    payload: &Value,
+    user_agent: &str,
+) -> Option<Value> {
+    let summary_url = format!("{base_url}/{QUOTA_SUMMARY_PATH}");
+    let request = |user_agent: &str| {
+        client
+            .post(&summary_url)
+            .bearer_auth(access_token)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .json(payload)
+    };
+    let mut summary = match request_quota_summary(request(user_agent)).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            modules::logger::log_warn(&format!("[Quota] {QUOTA_SUMMARY_PATH}: {error}"));
+            return None;
+        }
+    };
+
+    // The legacy request can return Claude/GPT only for some subscriptions.
+    if summary["groups"].is_array()
+        && GEMINI_SUMMARY_WINDOWS
+            .iter()
+            .any(|ids| measured_quota_window(&summary, ids).is_none())
+    {
+        let hub_user_agent = format!(
+            "antigravity/hub/{QUOTA_SUMMARY_HUB_VERSION} {}/{}",
+            load_code_assist_user_agent_os(),
+            load_code_assist_user_agent_arch()
+        );
+        match request_quota_summary(request(&hub_user_agent)).await {
+            Ok(fallback) => merge_missing_gemini_windows(&mut summary, &fallback),
+            Err(error) => modules::logger::log_warn(&format!(
+                "[Quota] {QUOTA_SUMMARY_PATH} Gemini fallback: {error}"
+            )),
+        }
+    }
+    Some(summary)
+}
+
+async fn request_quota_summary(request: reqwest::RequestBuilder) -> reqwest::Result<Value> {
+    request.send().await?.error_for_status()?.json().await
+}
+
 fn build_quota_data_from_response(
     quota_response: QuotaResponse,
     subscription_tier: Option<String>,
@@ -1224,69 +1321,22 @@ pub async fn fetch_quota_with_context(
                 let mut payload_value: serde_json::Value = serde_json::from_str(&body)
                     .map_err(|e| AppError::Unknown(format!("API 响应解析失败: {}", e)))?;
 
-                // Fetch retrieveUserQuotaSummary to get weekly and 5h buckets
-                let summary_url = format!("{}/v1internal:retrieveUserQuotaSummary", base_url);
-                let mut quota_summary_val: Option<serde_json::Value> = None;
+                // Cache the merged weekly and 5h buckets alongside the per-model quotas.
                 crate::modules::logger::log_info(&format!(
-                    "[Quota] 发送 retrieveUserQuotaSummary, url: {}",
-                    summary_url
+                    "[Quota] 发送 {QUOTA_SUMMARY_PATH}, url: {base_url}/{QUOTA_SUMMARY_PATH}"
                 ));
-                match client
-                    .post(&summary_url)
-                    .bearer_auth(access_token)
-                    .header(reqwest::header::USER_AGENT, &cloud_code_user_agent)
-                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                    .json(&payload)
-                    .send()
-                    .await
+                let quota_summary_val = fetch_quota_summary(
+                    &client,
+                    &base_url,
+                    access_token,
+                    &payload,
+                    &cloud_code_user_agent,
+                )
+                .await;
+                if let (Some(summary), Some(models_payload)) =
+                    (&quota_summary_val, payload_value.as_object_mut())
                 {
-                    Ok(res) => {
-                        let status = res.status();
-                        crate::modules::logger::log_info(&format!(
-                            "[Quota] retrieveUserQuotaSummary 返回状态码: {}",
-                            status
-                        ));
-                        if status.is_success() {
-                            if let Ok(summary_body) = res.text().await {
-                                crate::modules::logger::log_info(&format!(
-                                    "[Quota] retrieveUserQuotaSummary 响应长度: {}",
-                                    summary_body.len()
-                                ));
-                                if let Ok(val) =
-                                    serde_json::from_str::<serde_json::Value>(&summary_body)
-                                {
-                                    quota_summary_val = Some(val.clone());
-                                    // Merge into payload_value for caching
-                                    if let Some(obj) = payload_value.as_object_mut() {
-                                        obj.insert("quota_summary".to_string(), val);
-                                        crate::modules::logger::log_info(
-                                            "[Quota] 成功将 quota_summary 合并到 payload_value",
-                                        );
-                                    }
-                                } else {
-                                    crate::modules::logger::log_error(
-                                        "[Quota] retrieveUserQuotaSummary JSON 解析失败",
-                                    );
-                                }
-                            } else {
-                                crate::modules::logger::log_error(
-                                    "[Quota] retrieveUserQuotaSummary 读取 body 失败",
-                                );
-                            }
-                        } else {
-                            let err_text = res.text().await.unwrap_or_default();
-                            crate::modules::logger::log_error(&format!(
-                                "[Quota] retrieveUserQuotaSummary 请求未成功: {}, body: {}",
-                                status, err_text
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        crate::modules::logger::log_error(&format!(
-                            "[Quota] retrieveUserQuotaSummary 发送失败: {}",
-                            e
-                        ));
-                    }
+                    models_payload.insert("quota_summary".to_string(), summary.clone());
                 }
 
                 write_api_cache(
