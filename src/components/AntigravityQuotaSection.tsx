@@ -62,7 +62,11 @@ export function AntigravityQuotaSection({ items, isList = false, t }: Props) {
   };
 
   const bucketKeys = new Set(['claude:5h', 'claude:weekly', 'gemini:5h', 'gemini:weekly']);
-  const hasBuckets = items.some((item) => bucketKeys.has(item.key));
+  const claudeFiveHour = items.find((item) => item.key === 'claude:5h');
+  const claudeWeekly = items.find((item) => item.key === 'claude:weekly');
+  const geminiFiveHour = items.find((item) => item.key === 'gemini:5h');
+  const geminiWeekly = items.find((item) => item.key === 'gemini:weekly');
+  const hasClaude = Boolean(claudeFiveHour || claudeWeekly);
   return (
     <>
       {items.some((item) => item.stale) && (
@@ -70,17 +74,22 @@ export function AntigravityQuotaSection({ items, isList = false, t }: Props) {
           {t('common.shared.quota.cachedRefreshFailed')}
         </div>
       )}
-      {hasBuckets && ['claude', 'gemini'].map((family) => (
-        <div key={family} className="quota-column">
-          <div className="quota-column-title">{family === 'claude' ? 'Claude' : 'Gemini'}</div>
-          {renderBar(`${family}:5h`, '5h', items.find((item) => item.key === `${family}:5h`))}
-          {renderBar(
-            `${family}:weekly`,
-            t('common.quota.weeklyWindow'),
-            items.find((item) => item.key === `${family}:weekly`),
+      {hasClaude && (
+        <div className="quota-column">
+          <div className="quota-column-title">Claude</div>
+          {claudeFiveHour && renderBar(claudeFiveHour.key, '5h', claudeFiveHour)}
+          {claudeWeekly && renderBar(
+            claudeWeekly.key, t('common.quota.weeklyWindow'), claudeWeekly,
           )}
         </div>
-      ))}
+      )}
+      {(hasClaude || geminiFiveHour || geminiWeekly) && (
+        <div className="quota-column" style={hasClaude ? undefined : { gridColumn: '1 / -1' }}>
+          <div className="quota-column-title">Gemini</div>
+          {renderBar('gemini:5h', '5h', geminiFiveHour)}
+          {renderBar('gemini:weekly', t('common.quota.weeklyWindow'), geminiWeekly)}
+        </div>
+      )}
       {items.filter((item) => !bucketKeys.has(item.key)).map((item) => (
         <div key={item.key} className="quota-column">
           {renderBar(item.key, item.label, item)}

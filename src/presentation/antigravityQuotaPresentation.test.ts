@@ -55,18 +55,55 @@ test('only the Claude/Gemini windows are shown, aliases are not duplicated', () 
 });
 
 for (const isList of [false, true]) {
-  test(`missing windows render no-data rather than full progress (list=${isList})`, () => {
+  test(`a missing Gemini window renders a placeholder (list=${isList})`, () => {
     const items = getAntigravityQuotaDisplayItems(account([model('gemini-5h', 25)]), []);
     const html = renderToStaticMarkup(createElement(AntigravityQuotaSection, { items, isList, t }));
     assert.match(html, /25%/);
-    assert.doesNotMatch(html, /100%/);
-    assert.equal((html.match(/>—</g) || []).length, 3);
+    assert.doesNotMatch(html, /Claude|100%/);
+    assert.equal((html.match(/>—</g) || []).length, 1);
     assert.equal((html.match(/style="width:/g) || []).length, 1);
     const empty = renderToStaticMarkup(createElement(AntigravityQuotaSection, { items: [], isList, t }));
     assert.match(empty, /overview.noQuotaData/);
     assert.doesNotMatch(empty, /100%/);
   });
 }
+
+test('Claude windows without reset times are hidden in cards, lists, and quota previews', () => {
+  const paidAccount = account([
+    { ...model('3p-5h', 100), reset_time: '' },
+    { ...model('3p-weekly', 100), reset_time: '' },
+    model('gemini-5h', 75),
+    model('gemini-weekly', 85),
+  ]);
+  const items = getAntigravityQuotaDisplayItems(paidAccount, []);
+  assert.deepEqual(items.map((item) => item.key), ['gemini:5h', 'gemini:weekly']);
+
+  for (const isList of [false, true]) {
+    const html = renderToStaticMarkup(createElement(AntigravityQuotaSection, { items, isList, t }));
+    assert.match(html, /Gemini/);
+    assert.match(html, /85%/);
+    assert.doesNotMatch(html, /Claude|100%|>—</);
+  }
+
+  const presentation = buildAntigravityAccountPresentation(paidAccount, [], t);
+  assert.deepEqual(
+    buildQuotaPreviewLines(presentation.quotaItems).map((line) => line.key),
+    ['gemini:5h', 'gemini:weekly'],
+  );
+});
+
+test('Claude keeps the window with a valid reset when the other window has an invalid reset', () => {
+  const items = getAntigravityQuotaDisplayItems(account([
+    { ...model('3p-5h', 100), reset_time: 'invalid' },
+    model('3p-weekly', 42),
+    model('gemini-5h', 75),
+    model('gemini-weekly', 85),
+  ]), []);
+  const html = renderToStaticMarkup(createElement(AntigravityQuotaSection, { items, t }));
+  assert.match(html, /Claude/);
+  assert.match(html, /42%/);
+  assert.doesNotMatch(html, /100%|>—</);
+});
 
 test('stale summary warns only on cached buckets, including shared presentation and previews', () => {
   const cached = account([model('gemini-5h', 25), model('gemini-pro-high', 40)], true);

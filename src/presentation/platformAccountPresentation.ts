@@ -507,14 +507,17 @@ export function getAntigravityQuotaDisplayItems(
 ): AgQuotaDisplayItem[] {
   const models = account.quota?.models || [];
   const buckets = [
-    { key: 'claude:5h', label: 'Claude (5h)', names: ['3p-5h', 'claude:5h'] },
-    { key: 'claude:weekly', label: 'Claude (Weekly)', names: ['3p-weekly', 'claude:weekly'] },
+    { key: 'claude:5h', label: 'Claude (5h)', names: ['3p-5h', 'claude:5h'], requiresReset: true },
+    { key: 'claude:weekly', label: 'Claude (Weekly)', names: ['3p-weekly', 'claude:weekly'], requiresReset: true },
     { key: 'gemini:5h', label: 'Gemini (5h)', names: ['gemini-5h', 'gemini:5h'] },
     { key: 'gemini:weekly', label: 'Gemini (Weekly)', names: ['gemini-weekly', 'gemini:weekly'] },
   ];
   const result: AgQuotaDisplayItem[] = [];
   for (const bucket of buckets) {
-    const model = models.find((entry) => bucket.names.includes(entry.name));
+    const model = models.find((entry) =>
+      bucket.names.includes(entry.name)
+      && (!bucket.requiresReset || Number.isFinite(Date.parse(entry.reset_time))),
+    );
     if (model) {
       result.push({
         key: bucket.key,
