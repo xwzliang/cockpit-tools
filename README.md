@@ -28,7 +28,7 @@
 
 ### 1. 签名配置（可选）
 
-如需使用 Apple Developer ID 证书进行签名，可运行签名配置脚本导入证书（若无需 Developer ID，构建脚本会自动降级为 ad-hoc 签名供本地使用）：
+如需使用 Apple Developer ID 证书进行签名，可运行签名配置脚本导入证书（本机安装优先使用 Developer ID Application，其次使用 Apple Development，两者均不可用时才使用 ad-hoc 签名）：
 
 ```bash
 # 自动检测并导入 iCloud Drive 目录下的 .p12 / .pfx 证书

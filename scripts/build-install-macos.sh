@@ -167,46 +167,24 @@ detect_signing_identity() {
     return
   fi
 
-  local identities=""
-  local count=0
-  local identity=""
-
-  while IFS= read -r identity; do
-    [[ -n "$identity" ]] || continue
-    count=$((count + 1))
-    if [[ -z "$identities" ]]; then
-      identities="$identity"
-    else
-      identities="$identities
-$identity"
+  local identities kind matches labels count
+  identities="$(security find-identity -v -p codesigning)" || die 'Unable to list valid code-signing identities.'
+  for kind in 'Developer ID Application' 'Apple Development'; do
+    matches="$(printf '%s\n' "$identities" | awk -F '"' -v kind="$kind: " 'index($2, kind) == 1 {print}')"
+    [[ -n "$matches" ]] || continue
+    labels="$(printf '%s\n' "$matches" | cut -d '"' -f 2 | LC_ALL=C sort -u)"
+    count="$(printf '%s\n' "$labels" | awk 'END {print NR}')"
+    if [[ "$count" -ne 1 ]]; then
+      printf 'Multiple %s signing identities are available:\n%s\n' "$kind" "$labels" >&2
+      die 'Set SIGN_IDENTITY to the certificate fingerprint for this build.'
     fi
-  done <<EOF
-$(security find-identity -v -p codesigning 2>/dev/null   | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p')
-EOF
-
-  if [[ "$count" -eq 0 ]]; then
-    local development_identities=""
-    development_identities="$(security find-identity -v -p codesigning 2>/dev/null \
-      | sed -n 's/.*"\(Apple Development:.*\)".*/\1/p')"
-
-    if [[ -n "$development_identities" ]]; then
-      log "Apple Development signing identity found, but no Developer ID Application identity is available." >&2
-      printf '%s\n' "$development_identities" | sed 's/^/    /' >&2
-      log "Apple Development identities are not used for this local distribution build; using ad-hoc signing instead." >&2
-    else
-      log "No Developer ID Application identity found; using ad-hoc signing for local installation." >&2
-    fi
-
-    printf '%s\n' "-"
+    # Renewed certificates may share a display name. codesign needs an exact
+    # fingerprint in that case to select a certificate unambiguously.
+    printf '%s\n' "$matches" | awk '{print $2}' | LC_ALL=C sort | sed -n '1p'
     return
-  fi
-
-  if [[ "$count" -gt 1 ]]; then
-    printf 'Multiple Developer ID Application identities found:\n%s\n' "$identities" >&2
-    die 'Set SIGN_IDENTITY explicitly to choose one.'
-  fi
-
-  printf '%s\n' "$identities"
+  done
+  log 'No valid signing certificate found. Ad-hoc builds can require new Accessibility approval after each rebuild.' >&2
+  printf '%s\n' '-'
 }
 
 [[ "$(uname -s)" == "Darwin" ]] || die "This script only supports macOS."
@@ -283,10 +261,9 @@ printf '\nInstalled successfully: %s\n' "$DEST"
 printf 'Signing identity: %s\n' "$SELECTED_IDENTITY"
 if [[ "$SELECTED_IDENTITY" == "-" ]]; then
   printf 'This is an ad-hoc signed local build intended for installation on your own Mac(s).\n'
-  printf 'No Developer ID Application certificate was used; Apple Development certificates are intentionally ignored here.\n'
   printf 'It does not use TestFlight and has no TestFlight expiration.\n'
 else
-  printf 'Developer ID signing was used. Notarization is not performed by this script.\n'
+  printf 'Certificate signing was used. This script does not notarize the app.\n'
 fi
 
 if [[ "$LAUNCH_APP" == "1" ]]; then

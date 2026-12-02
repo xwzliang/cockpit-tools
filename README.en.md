@@ -27,7 +27,7 @@ The repository includes out-of-the-box scripts for automated building, signing, 
 
 ### 1. Signing Setup (Optional)
 
-If you wish to sign with an Apple Developer ID certificate, run the setup script to import your certificate (if omitted, the build script automatically falls back to ad-hoc signing for local use):
+If you wish to sign with an Apple Developer ID certificate, run the setup script to import your certificate (local installs prefer Developer ID Application, then Apple Development, and use ad-hoc signing when neither is available):
 
 ```bash
 # Automatically detects and imports a .p12 / .pfx certificate from iCloud Drive
