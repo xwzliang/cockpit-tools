@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
+#[cfg(target_os = "macos")]
+#[path = "codex_auto_resume_desktop.rs"]
+mod desktop;
+
 const RETRY_STATE_FILE: &str = "codex_auto_resume_retries.json";
 const RECOVERY_WRITER_BUSY: &str =
     "Codex still owns this thread in another app. Continue there or release the thread so Cockpit can retry.";
@@ -142,10 +146,17 @@ pub fn load_resumed_task_records() -> Vec<ResumedTaskRecord> {
     if !path.exists() {
         return Vec::new();
     }
-    match std::fs::read_to_string(&path) {
+    let records = match std::fs::read_to_string(&path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => Vec::new(),
-    }
+    };
+    #[cfg(target_os = "macos")]
+    let records = {
+        let mut records = records;
+        desktop::reconcile_history(&mut records);
+        records
+    };
+    records
 }
 
 pub fn record_resumed_task(record: ResumedTaskRecord) {
@@ -404,13 +415,13 @@ def detect_interrupted_tasks():
             cur_s = conn_s.cursor()
             title_expr = "COALESCE(NULLIF(TRIM(name), ''), title)" if any(row[1] == "name" for row in conn_s.execute("PRAGMA table_info(threads)")) else "title"
             
-            cur_g.execute("SELECT thread_id, goal_id, objective, status, updated_at_ms FROM thread_goals WHERE status IN ('usage_limited', 'blocked')")
+            cur_g.execute("SELECT thread_id, goal_id, objective, status, updated_at_ms FROM thread_goals WHERE status IN ('active', 'usage_limited', 'blocked')")
             for row in cur_g.fetchall():
                 thread_id, goal_id, objective, g_status, updated_at_ms = row
                 if is_thread_in_progress(hist_db, thread_id):
                     continue
                 
-                cur_s.execute(f"SELECT cwd, {title_expr}, model, rollout_path FROM threads WHERE id = ?", (thread_id,))
+                cur_s.execute(f"SELECT cwd, {title_expr}, model, rollout_path FROM threads WHERE id = ? AND archived = 0", (thread_id,))
                 s_row = cur_s.fetchone()
                 cwd = s_row[0] if s_row else None
                 title = s_row[1] if s_row and s_row[1] else objective
@@ -419,7 +430,8 @@ def detect_interrupted_tasks():
                 
                 resets_at, reset_window_minutes, error_msg, is_limited = parse_rollout_tail(rollout_path)
                 
-                if not is_limited:
+                restart_at = restart_interruption(hist_db, thread_id, rollout_path) if s_row and g_status == "active" else None
+                if not is_limited and not restart_at:
                     continue
                 
                 seen_threads.add(thread_id)
@@ -427,6 +439,7 @@ def detect_interrupted_tasks():
                     "id": f"ssh:{thread_id}",
                     "source": "ssh",
                     "thread_id": thread_id,
+                    "restart_interrupted_at": restart_at,
                     "goal_id": goal_id,
                     "is_goal": True,
                     "title": title,
@@ -619,7 +632,7 @@ def resume_thread(thread_id, is_goal, prompt, cwd=None, model=None):
         try:
             conn = sqlite3.connect(str(goals_db))
             cur = conn.cursor()
-            cur.execute("UPDATE thread_goals SET status = 'active', updated_at_ms = ? WHERE thread_id = ?", (int(time.time()*1000), thread_id))
+            cur.execute("UPDATE thread_goals SET status = 'active', updated_at_ms = ? WHERE thread_id = ? AND status IN ('usage_limited','blocked')", (int(time.time()*1000), thread_id))
             conn.commit()
             conn.close()
         except Exception:
@@ -708,6 +721,8 @@ def resume_thread(thread_id, is_goal, prompt, cwd=None, model=None):
                         err_obj = msg["error"]
                         err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                         s.close()
+                        if "already has an active writer" in str(err_msg).lower() and writer_is_busy(codex_home, thread_id):
+                            return {"success": False, "mode": "writer-busy", "message": str(err_msg)}
                         return {"success": False, "message": f"Codex 会话恢复失败: {err_msg}"}
                     break
 
@@ -1120,7 +1135,7 @@ pub fn detect_local_tasks() -> Vec<InterruptedCodexTask> {
 
         if let (Ok(conn_g), Ok(conn_s)) = (conn_g, conn_s) {
             let stmt = conn_g.prepare(
-                "SELECT thread_id, goal_id, objective, status, updated_at_ms FROM thread_goals WHERE status IN ('usage_limited', 'blocked')",
+                "SELECT thread_id, goal_id, objective, status, updated_at_ms FROM thread_goals WHERE status IN ('active', 'usage_limited', 'blocked')",
             );
             if let Ok(mut stmt) = stmt {
                 let rows = stmt.query_map([], |row| {
@@ -1142,7 +1157,7 @@ pub fn detect_local_tasks() -> Vec<InterruptedCodexTask> {
                         }
 
                         let s_stmt = conn_s.prepare(
-                            "SELECT cwd, title, model, rollout_path FROM threads WHERE id = ?",
+                            "SELECT cwd, title, model, rollout_path FROM threads WHERE id = ? AND archived = 0",
                         );
                         let mut cwd = None;
                         let mut title = objective.clone();
@@ -1490,18 +1505,20 @@ fn parse_recovery_helper_output(output: &str) -> Result<ResumeTaskResult, String
     }
 }
 
+fn default_recovery_prompt(is_goal: bool) -> &'static str {
+    if is_goal {
+        "Continue working toward the active thread goal."
+    } else {
+        "Continue where you left off and finish the task."
+    }
+}
+
 async fn resume_task_internal(
     task: &InterruptedCodexTask,
     custom_prompt: Option<String>,
     countdown_token: Option<u64>,
 ) -> Result<ResumeTaskResult, String> {
-    let prompt = custom_prompt.unwrap_or_else(|| {
-        if task.is_goal {
-            "Continue working toward the active thread goal.".to_string()
-        } else {
-            "Continue where you left off and finish the task.".to_string()
-        }
-    });
+    let prompt = custom_prompt.unwrap_or_else(|| default_recovery_prompt(task.is_goal).to_string());
 
     let helper_json = serde_json::json!({
         "thread_id": task.thread_id,
@@ -1531,7 +1548,14 @@ async fn resume_task_internal(
                 }
                 let output = child.wait_with_output().await
                     .map_err(|error| format!("Could not wait for Codex recovery helper: {error}"))?;
-                return parse_recovery_helper_output(&String::from_utf8_lossy(&output.stdout));
+                let result = parse_recovery_helper_output(&String::from_utf8_lossy(&output.stdout));
+                #[cfg(target_os = "macos")]
+                if matches!(&result, Err(error) if error == RECOVERY_WRITER_BUSY) {
+                    let task = task.clone();
+                    return tokio::task::spawn_blocking(move || desktop::resume(task, prompt, countdown_token))
+                        .await.map_err(|error| error.to_string())?;
+                }
+                return result;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("Could not launch Codex recovery helper: {error}")),

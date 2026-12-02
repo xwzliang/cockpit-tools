@@ -94,6 +94,16 @@ with tempfile.TemporaryDirectory() as folder:
     events(['task_started','turn_aborted'])
     tasks = detected()
     assert len(tasks)==1 and tasks[0]['restart_interrupted_at']==now
+    # A failed turn can leave its goal active. Both failure and switch recovery
+    # must retain that goal's identity when choosing the continuation prompt.
+    goals = sqlite3.connect(home / 'goals_1.sqlite')
+    goals.execute('CREATE TABLE thread_goals(thread_id, goal_id, objective, status, updated_at_ms)')
+    goals.execute("INSERT INTO thread_goals VALUES ('t', 'goal', 'objective', 'active', ?)", (now * 1000,))
+    goals.commit()
+    assert [(task['goal_id'], task['is_goal'], task['restart_interrupted_at']) for task in detected()] == [('goal', True, now)]
+    rollout.write_text(json.dumps({'type':'event_msg','payload':{'type':'task_complete','error':{'message':'quota exhausted'}}}))
+    assert [(task['goal_id'], task['is_goal']) for task in detected()] == [('goal', True)]
+    events(['task_started','turn_aborted'])
     args = base64.b64encode(json.dumps({'thread_id':'t','since':0,'restart_interrupted_at':now}).encode()).decode()
     assert subprocess.check_output(['python3','-c',progress,args],env=env,text=True).strip()=='__RECOVERY_PROGRESS__retry'
     for kinds, at, reason in [(['task_started','turn_aborted'],now-600,None),(['task_started','task_complete'],now,None),(['task_started','turn_aborted'],now,'user_requested'),(['task_started','turn_aborted','task_started'],now,None)]:
