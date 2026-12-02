@@ -14,6 +14,8 @@ use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 const RETRY_STATE_FILE: &str = "codex_auto_resume_retries.json";
+const RECOVERY_WRITER_BUSY: &str =
+    "Codex still owns this thread in another app. Continue there or release the thread so Cockpit can retry.";
 static RETRY_STATE: OnceLock<Mutex<HashMap<String, RecoveryRetry>>> = OnceLock::new();
 static RECOVERY_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -569,6 +571,39 @@ def resume_desktop_owner(codex_home, thread_id, prompt):
     finally:
         sock.close()
 
+def writer_is_busy(codex_home, thread_id):
+    try:
+        import fcntl
+        # The upstream lock file stays on disk after its owner releases it.
+        with open(codex_home / "thread-writer-locks" / (str(uuid.UUID(thread_id)) + ".lock"), "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except (ImportError, OSError, ValueError):
+        pass
+    return False
+
+def wait_for_cli_turn(child, log_file, offset):
+    deadline = time.monotonic() + 12
+    with open(log_file, "rb") as log:
+        log.seek(offset)
+        while time.monotonic() < deadline:
+            offset = log.tell()
+            line = log.readline()
+            if line.endswith(b"\n"):
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(event, dict) and event.get("type") == "turn.started":
+                    return True
+                continue
+            if child.poll() is not None:
+                break
+            log.seek(offset)
+            time.sleep(0.1)
+    return False
+
 def resume_thread(thread_id, is_goal, prompt, cwd=None, model=None):
     codex_home_env = os.environ.get("CODEX_HOME")
     codex_home = Path(codex_home_env) if codex_home_env else (Path.home() / ".codex")
@@ -704,26 +739,33 @@ def resume_thread(thread_id, is_goal, prompt, cwd=None, model=None):
                 return {"success": False, "message": f"Codex 通信异常: {str(e)}"}
 
     # Fallback to CLI only if app-server socket is not connected
+    if writer_is_busy(codex_home, thread_id):
+        return {"success": False, "mode": "writer-busy", "message": "Another Codex process owns this thread"}
     import shutil
     candidates = [shutil.which("codex"), str(Path.home() / ".local/bin/codex"),
         "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
     for root in [Path.home() / "Applications", Path("/Applications")]:
         for name in ["ChatGPT.app", "Codex.app"]:
             resources = root / name / "Contents/Resources"
-            candidates.extend([str(resources / "codex"), str(resources / "codex-cli/bin/codex")])
+            candidates.extend([str(resources / "codex"), str(resources / "codex-cli/bin/codex"),
+                str(resources / "codex-cli/CodexCLI.app/Contents/MacOS/codex")])
     codex_bin = next((path for path in candidates if path and os.path.isfile(path) and os.access(path, os.X_OK)), None)
     if not codex_bin:
         return {"success": False, "message": "No executable Codex CLI or desktop owner found"}
     target_cwd = cwd if (cwd and os.path.isdir(cwd)) else str(Path.home())
     log_file = codex_home / f"auto_resume_{thread_id}.log"
-    cmd = [codex_bin, "exec", "resume", "--skip-git-repo-check"]
+    cmd = [codex_bin, "exec", "resume", "--skip-git-repo-check", "--json"]
     if model: cmd.extend(["--model", model])
     cmd.extend([thread_id, prompt])
-    with open(log_file, "a") as f:
+    with open(log_file, "ab") as f:
+        offset = f.tell()
         child = subprocess.Popen(cmd, cwd=target_cwd, stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
-    time.sleep(1)
-    if child.poll() is not None and child.returncode != 0:
-        return {"success": False, "message": f"Codex exited with code {child.returncode}; see {log_file}"}
+    if not wait_for_cli_turn(child, log_file, offset):
+        code = child.poll()
+        if code is not None and writer_is_busy(codex_home, thread_id):
+            return {"success": False, "mode": "writer-busy", "message": "Another Codex process owns this thread"}
+        detail = f"Codex exited with code {code}" if code is not None else "Codex is still starting"
+        return {"success": False, "message": f"{detail} before acknowledging a turn; see {log_file}"}
     return {"success": True, "mode": "cli", "message": f"已通过 Codex CLI 后台启动恢复任务: {thread_id}"}
 
 try:
@@ -1402,6 +1444,7 @@ pub async fn resume_task(
                 message: res.message.clone(),
             });
         }
+        Err(err) if trigger_type == "auto" && err == RECOVERY_WRITER_BUSY => {}
         Err(err) => {
             record_resumed_task(ResumedTaskRecord {
                 id: task.id.clone(),
@@ -1422,6 +1465,29 @@ pub async fn resume_task(
         }
     }
     result
+}
+
+fn parse_recovery_helper_output(output: &str) -> Result<ResumeTaskResult, String> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(flatten)]
+        result: ResumeTaskResult,
+        mode: Option<String>,
+    }
+    let payload = output
+        .split_once("__CODEX_RESUME_RESULT_JSON_START__")
+        .and_then(|(_, tail)| tail.split_once("__CODEX_RESUME_RESULT_JSON_END__"))
+        .map(|(payload, _)| payload.trim())
+        .ok_or("Codex recovery helper did not return a launch result")?;
+    let response: Response = serde_json::from_str(payload)
+        .map_err(|error| format!("Invalid Codex recovery result: {error}"))?;
+    if response.result.success {
+        Ok(response.result)
+    } else if response.mode.as_deref() == Some("writer-busy") {
+        Err(RECOVERY_WRITER_BUSY.to_string())
+    } else {
+        Err(response.result.message)
+    }
 }
 
 async fn resume_task_internal(
@@ -1448,8 +1514,7 @@ async fn resume_task_internal(
     let b64_json = BASE64_STANDARD.encode(helper_json.as_bytes());
 
     if task.source == "local" {
-        // Attempt using python resume helper first (handles app-server socket & goals_1.sqlite cleanly)
-        let child = std::process::Command::new("python3")
+        let child = tokio::process::Command::new("python3")
             .arg("-")
             .arg(&b64_json)
             .stdin(Stdio::piped())
@@ -1457,42 +1522,22 @@ async fn resume_task_internal(
             .stderr(Stdio::piped())
             .spawn();
 
-        if let Ok(mut c) = child {
-            if let Some(mut stdin) = c.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(PYTHON_RESUME_HELPER.as_bytes());
-            }
-            if let Ok(output) = c.wait_with_output() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let start_tag = "__CODEX_RESUME_RESULT_JSON_START__";
-                let end_tag = "__CODEX_RESUME_RESULT_JSON_END__";
-                if let (Some(s_idx), Some(e_idx)) = (stdout.find(start_tag), stdout.find(end_tag)) {
-                    let json_str = stdout[s_idx + start_tag.len()..e_idx].trim();
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        if val.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-                            let msg = val
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("恢复成功");
-                            logger::log_info(&format!(
-                                "[CodexAutoResume] 成功启动本地任务恢复: thread_id={}, 结果: {}",
-                                task.thread_id, msg
-                            ));
-                            return Ok(ResumeTaskResult {
-                                success: true,
-                                message: msg.to_string(),
-                            });
-                        }
-                        if val.get("mode").and_then(|v| v.as_str()) == Some("desktop-ipc") {
-                            return Err(val.get("message").and_then(|v| v.as_str())
-                                .unwrap_or("Desktop task recovery failed").to_string());
-                        }
-                    }
+        match child {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    stdin.write_all(PYTHON_RESUME_HELPER.as_bytes()).await
+                        .map_err(|error| format!("Could not write to Codex recovery helper: {error}"))?;
                 }
+                let output = child.wait_with_output().await
+                    .map_err(|error| format!("Could not wait for Codex recovery helper: {error}"))?;
+                return parse_recovery_helper_output(&String::from_utf8_lossy(&output.stdout));
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not launch Codex recovery helper: {error}")),
         }
 
-        // Fallback to standard CLI spawn if python helper not present or errored
+        // Only fall back if Python could not start. The helper might already own a turn otherwise.
         let binary = crate::modules::codex_wakeup::resolve_binary()
             .map_err(|e| format!("未找到本地 Codex CLI: {}", e.message))?;
 
@@ -1570,36 +1615,11 @@ async fn resume_task_internal(
         )
         .await?;
 
-        let start_tag = "__CODEX_RESUME_RESULT_JSON_START__";
-        let end_tag = "__CODEX_RESUME_RESULT_JSON_END__";
-
-        if let (Some(s_idx), Some(e_idx)) = (output.find(start_tag), output.find(end_tag)) {
-            let json_str = output[s_idx + start_tag.len()..e_idx].trim();
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                if val.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let msg = val
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("恢复成功");
-                    logger::log_info(&format!(
-                        "[CodexAutoResume] 成功在 SSH 服务器【{}】恢复任务: thread_id={}, 结果: {}",
-                        server.name, task.thread_id, msg
-                    ));
-                    return Ok(ResumeTaskResult {
-                        success: true,
-                        message: format!("已在服务器【{}】恢复任务: {}", server.name, msg),
-                    });
-                } else {
-                    let err = val
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("远端 Python 执行失败");
-                    return Err(err.to_string());
-                }
-            }
-        }
-
-        Err(format!("SSH server {} did not return a valid recovery result", server.name))
+        let result = parse_recovery_helper_output(&output)?;
+        Ok(ResumeTaskResult {
+            message: format!("已在服务器【{}】恢复任务: {}", server.name, result.message),
+            ..result
+        })
     } else {
         Err(format!("未知任务来源: {}", task.source))
     }
@@ -1937,6 +1957,34 @@ def timestamp(value):
     except (ValueError, TypeError):
         try: return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
         except Exception: return 0
+
+def rollout_progress(lines):
+    newer_activity = False
+    for line in reversed(lines):
+        try: event = json.loads(line)
+        except Exception: continue
+        payload = event.get("payload", {})
+        kind = payload.get("type")
+        event_at = timestamp(event.get("timestamp"))
+        recent = not since or event_at >= since
+        if event.get("type") == "response_item" and kind != "compaction":
+            if recent: newer_activity = True
+        elif event.get("type") == "event_msg":
+            if kind in ("task_complete", "task_completed", "turn_aborted", "task_started"):
+                if newer_activity: return "running"
+                if kind == "task_started": return "running" if recent else None
+                if kind == "turn_aborted":
+                    restart_at = args.get("restart_interrupted_at")
+                    if restart_at and int(event_at) == restart_at:
+                        return "retry" if recent else "earlier_failure"
+                    return "finished" if recent else None
+                if payload.get("error"):
+                    return "retry" if recent else "earlier_failure"
+                return "finished" if recent else None
+            if recent and kind in ("agent_reasoning", "agent_message", "exec_command_begin", "exec_command_end", "error"):
+                newer_activity = True
+    return "running" if newer_activity else None
+
 try:
     db = sqlite3.connect(f"file:{home / 'thread_history_1.sqlite'}?mode=ro", uri=True)
     row = db.execute("SELECT status, started_at FROM thread_turns WHERE thread_id = ? ORDER BY started_at DESC LIMIT 1", (thread,)).fetchone()
@@ -1957,45 +2005,14 @@ try:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 262144))
             lines = f.read().decode("utf-8", errors="ignore").splitlines()
-        # Long command output may push task_started outside this tail. Without
-        # a terminal event, an existing transcript is not proof of interruption.
-        if any(line.strip() for line in lines):
-            result = "running"
-        ended = False
-        failed = False
-        newer_activity = False
-        for line in reversed(lines):
-            try: event = json.loads(line)
-            except Exception: continue
-            if since and timestamp(event.get("timestamp")) < since: break
-            payload = event.get("payload", {})
-            if event.get("type") == "response_item" and not ended:
-                newer_activity = True
-            if event.get("type") == "event_msg":
-                kind = payload.get("type")
-                if kind in ("agent_reasoning", "agent_message", "exec_command_begin", "exec_command_end") and not ended:
-                    newer_activity = True
-                if kind in ("task_complete", "task_completed"):
-                    if newer_activity:
-                        break
-                    failed = failed or bool(payload.get("error"))
-                    ended = True
-                    result = "retry" if failed else "finished"
-                    break
-                if kind == "turn_aborted":
-                    restart_at = args.get("restart_interrupted_at")
-                    result = "retry" if not since and restart_at and int(timestamp(event.get("timestamp"))) == restart_at else "finished"
-                    break
-                if kind == "task_started":
-                    result = ("retry" if failed else "finished") if ended else "running"
-                    break
-                if kind == "error":
-                    failed = True
-                    if ended:
-                        result = "retry"
-                    continue
-except Exception:
-    if result != "running": result = "unknown"
+        progress = rollout_progress(lines)
+        if progress == "earlier_failure":
+            # A launch can fail before appending to the rollout. Keep a newer
+            # history observation if there is one, otherwise retry the failure.
+            if result == "unknown": result = "retry"
+        elif progress is not None:
+            result = progress
+except Exception: pass
 try:
     # The CLI fallback may not write thread_history while it is executing.
     processes = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=5).stdout
@@ -2142,6 +2159,15 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) {
             // A user cancellation is not a failed launch and must not consume retries.
             let mut retries = retry_state().lock().unwrap_or_else(|e| e.into_inner());
             retries.insert(task.id.clone(), retry.clone());
+            save_retry_state(&retries);
+            continue;
+        }
+        if matches!(&res, Err(error) if error == RECOVERY_WRITER_BUSY) {
+            logger::log_info(&format!("[CodexAutoResume] Waiting for Codex to release {}", task.id));
+            let mut deferred = retry;
+            deferred.next_attempt_at = Utc::now().timestamp() + 60;
+            let mut retries = retry_state().lock().unwrap_or_else(|e| e.into_inner());
+            retries.insert(task.id.clone(), deferred);
             save_retry_state(&retries);
             continue;
         }
@@ -2438,12 +2464,33 @@ with tempfile.TemporaryDirectory() as root:
         def poll(self): return self.returncode
     subprocess.Popen = lambda cmd, **kwargs: (captured.append(cmd) or Child())
     for binary in ['/Applications/ChatGPT.app/Contents/Resources/codex',
-                   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex']:
+                   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+                   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex']:
         os.path.isfile = lambda path: path == binary
         result = resume_thread('fixture', False, 'Continue', root, 'saved-model')
         assert not result['success'], result
         assert captured[-1][0] == binary
+        assert '--json' in captured[-1]
         assert captured[-1][-4:] == ['--model', 'saved-model', 'fixture', 'Continue']
+    log = Path(root) / 'auto_resume_fixture.log'
+    log.write_text('{"type":"turn.started"}\n')
+    assert not resume_thread('fixture', False, 'Continue', root)['success']
+    def acknowledged(cmd, **kwargs):
+        kwargs['stdout'].write(b'{"type":"turn.started"}\n')
+        kwargs['stdout'].flush()
+        return Child()
+    subprocess.Popen = acknowledged
+    assert resume_thread('fixture', False, 'Continue', root)['success']
+    if os.name == 'posix':
+        import fcntl
+        folder = Path(root) / 'thread-writer-locks'
+        folder.mkdir()
+        thread_id = str(uuid.uuid4())
+        with (folder / (thread_id + '.lock')).open('wb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = resume_thread(thread_id, False, 'Continue', root)
+            assert not result['success'] and result['mode'] == 'writer-busy', result
+        assert resume_thread(thread_id, False, 'Continue', root)['success']
 "#;
         let mut child = std::process::Command::new("python3").arg("-")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -2572,10 +2619,24 @@ for accepted in (True, False):
                 ("inProgress", (now - 100) * 1000, "error", "running"),
                 ("completed", now * 1000, "error_then_complete", "finished"),
                 ("interrupted", (now - 100) * 1000, "error_while_running", "running"),
+                ("failed", (now - 100) * 1000, "stale_activity", if since == 0 { "running" } else { "retry" }),
+                ("failed", (now - 100) * 1000, "stale_failure", "retry"),
+                ("completed", (now - 100) * 1000, "stale_failure", "retry"),
+                ("completed", now * 1000, "stale_failure", if since == 0 { "retry" } else { "finished" }),
             ] {
-                let line = if rollout_kind.is_empty() { String::new() } else {
-                    serde_json::json!({"timestamp": Utc::now().to_rfc3339(),
-                        "type": "event_msg", "payload": {"type": rollout_kind}}).to_string()
+                let line = match rollout_kind {
+                    "" => String::new(),
+                    "stale_activity" | "stale_failure" => {
+                        let (kind, error) = if rollout_kind == "stale_failure" {
+                            ("task_complete", serde_json::json!({"message":"usage limit"}))
+                        } else {
+                            ("agent_reasoning", serde_json::Value::Null)
+                        };
+                        serde_json::json!({"timestamp": chrono::DateTime::<Utc>::from_timestamp(now - 30, 0).unwrap().to_rfc3339(),
+                            "type": "event_msg", "payload": {"type": kind, "error": error}}).to_string()
+                    }
+                    kind => serde_json::json!({"timestamp": Utc::now().to_rfc3339(),
+                        "type": "event_msg", "payload": {"type": kind}}).to_string(),
                 };
                 let line = if matches!(rollout_kind, "error_then_complete" | "error_while_running") {
                     let final_kind = if rollout_kind == "error_then_complete" { "task_complete" } else { "agent_reasoning" };
