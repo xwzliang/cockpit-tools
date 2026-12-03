@@ -112,6 +112,23 @@ fn open(root: &Path, cid: &str) -> Option<Connection> {
     Connection::open_with_flags(uri.as_str(), flags).ok()
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parent_idle(root: &Path, cid: &str) -> bool {
+    let Ok(db) = Connection::open_with_flags(
+        root.join("conversation_summaries.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT status = 'CASCADE_RUN_STATUS_IDLE' AND COALESCE(killed, 0) = 0
+         FROM conversation_summaries WHERE conversation_id = ?1",
+        [cid],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 pub(super) fn advanced(root: &Path, cid: &str, after: i64) -> bool {
     latest(root, cid, 0).is_some_and(|step| step.index > after && step.error.is_none())
 }
@@ -265,6 +282,10 @@ mod tests {
                     .unwrap();
             }
         }
+        assert!(super::parent_idle(&root, "busy_quota"));
+        assert!(!super::parent_idle(&root, "running"));
+        assert!(!super::parent_idle(&root, "stopped"));
+        assert!(!super::parent_idle(&root, "missing"));
         let local = detect_in_home(&home, None, now.timestamp(), &HashSet::new());
         let output = std::process::Command::new("python3")
             .args(["-c", PYTHON_REMOTE_PROBE])

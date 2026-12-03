@@ -4,6 +4,7 @@ use std::ffi::{c_char, c_void, CString};
 unsafe extern "C" {
     fn cockpit_resume_antigravity_desktop(
         thread: *const c_char,
+        title: *const c_char,
         message: *const c_char,
         prefer_retry: bool,
         context: *const c_void,
@@ -29,8 +30,11 @@ extern "C" fn eligible(context: *const c_void) -> bool {
             return false;
         }
     }
-    terminal::latest(&attempt.root, &task.thread_id, task.updated_at)
-        .is_some_and(|s| s.index == attempt.index && s.error.is_some())
+    // Navigation can take several seconds. The parent may have restarted
+    // before its next step is written. A busy child alone is still allowed.
+    terminal::parent_idle(&attempt.root, &task.thread_id)
+        && terminal::latest(&attempt.root, &task.thread_id, task.updated_at)
+            .is_some_and(|s| s.index == attempt.index && s.error.is_some())
 }
 
 pub(super) fn resume(
@@ -50,10 +54,12 @@ pub(super) fn resume(
         token,
     };
     let thread = CString::new(id.to_string()).unwrap();
+    let title = CString::new(task.title.as_str()).map_err(|_| "Invalid conversation title")?;
     let message = CString::new(prompt).map_err(|_| "Invalid recovery prompt")?;
     let code = unsafe {
         cockpit_resume_antigravity_desktop(
             thread.as_ptr(),
+            title.as_ptr(),
             message.as_ptr(),
             prompt == DEFAULT_RECOVERY_PROMPT,
             (&attempt as *const Attempt).cast(),
@@ -63,7 +69,7 @@ pub(super) fn resume(
     match code {
         0 | 6 => (),
         1 => return Err(
-            "Open the interrupted conversation in Antigravity so Cockpit can verify its chat ID."
+            "Cockpit could not select and verify the interrupted Antigravity chat. Check the sidebar and any unsent draft."
                 .into(),
         ),
         2 => {
