@@ -27,7 +27,7 @@ With automatic restore enabled, Cockpit checks recent idle conversations locally
 
 When Antigravity reports a quota reset, Cockpit waits until that time before starting its cancellable one-minute countdown. It checks the conversation again and refreshes account quota before sending. Recovery can take longer if quota is still exhausted or the refresh fails.
 
-On macOS, if the local API cannot resume a desktop conversation, keep that chat open in Antigravity and allow Cockpit Tools under **System Settings → Privacy & Security → Accessibility**. The desktop fallback checks the chat ID, leaves existing drafts alone, and confirms the new user turn in conversation history. A confirmed continuation means the prompt was recorded. The task itself can still encounter another error.
+On macOS, if the local API cannot resume a desktop conversation, keep that chat open in Antigravity and allow Cockpit Tools under **System Settings → Privacy & Security → Accessibility**. The desktop fallback checks the chat ID and leaves existing drafts alone. For automatic recovery it dismisses the expired baseline quota notice and uses **Retry** when the error panel offers it. Cockpit checks for a later successful step. If it sends a continuation through the composer instead, it verifies the new user message in conversation history. The task itself can still encounter another error.
 
 ## macOS Quick Build & Install
 

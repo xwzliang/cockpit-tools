@@ -111,6 +111,10 @@ fn open(root: &Path, cid: &str) -> Option<Connection> {
     Connection::open_with_flags(uri.as_str(), flags).ok()
 }
 
+pub(super) fn advanced(root: &Path, cid: &str, after: i64) -> bool {
+    latest(root, cid, 0).is_some_and(|step| step.index > after && step.error.is_none())
+}
+
 pub(super) fn recorded(root: &Path, cid: &str, after: i64, prompt: &str) -> bool {
     let Some(db) = open(root, cid) else {
         return false;
@@ -268,6 +272,9 @@ mod tests {
             );
         }
         let steps = rusqlite::Connection::open(root.join("conversations/quota.db")).unwrap();
+        assert!(!super::advanced(&root, "quota", 349));
+        assert!(!super::advanced(&root, "quota", 348));
+        assert!(super::advanced(&root, "resolved", 349));
         assert!(!super::recorded(&root, "quota", 349, "Continue"));
         steps
             .execute(

@@ -5,6 +5,7 @@ unsafe extern "C" {
     fn cockpit_resume_antigravity_desktop(
         thread: *const c_char,
         message: *const c_char,
+        prefer_retry: bool,
         context: *const c_void,
         eligible: extern "C" fn(*const c_void) -> bool,
     ) -> i32;
@@ -54,12 +55,13 @@ pub(super) fn resume(
         cockpit_resume_antigravity_desktop(
             thread.as_ptr(),
             message.as_ptr(),
+            prompt == DEFAULT_RECOVERY_PROMPT,
             (&attempt as *const Attempt).cast(),
             eligible,
         )
     };
     match code {
-        0 => (),
+        0 | 6 => (),
         1 => return Err(
             "Open the interrupted conversation in Antigravity so Cockpit can verify its chat ID."
                 .into(),
@@ -74,8 +76,15 @@ pub(super) fn resume(
         4 => return Err("Automatic restore cancelled".into()),
         _ => return Err("Antigravity did not accept the desktop recovery prompt.".into()),
     }
-    for _ in 0..60 {
-        if terminal::recorded(&attempt.root, &task.thread_id, attempt.index, prompt) {
+    // Native Retry continues the same turn without creating a USER_INPUT.
+    for _ in 0..120 {
+        if code == 6 && terminal::advanced(&attempt.root, &task.thread_id, attempt.index) {
+            return Ok(ResumeTaskResult {
+                success: true,
+                message: format!("Antigravity continued the interrupted turn in {id}"),
+            });
+        }
+        if code == 0 && terminal::recorded(&attempt.root, &task.thread_id, attempt.index, prompt) {
             return Ok(ResumeTaskResult {
                 success: true,
                 message: format!("Antigravity recorded the continuation in {id}"),
@@ -83,5 +92,5 @@ pub(super) fn resume(
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    Err("Antigravity has not confirmed a new user turn in the interrupted conversation.".into())
+    Err("Antigravity has not confirmed progress in the interrupted conversation.".into())
 }

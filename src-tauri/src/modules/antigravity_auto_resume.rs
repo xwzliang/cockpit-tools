@@ -1036,6 +1036,7 @@ async fn resume_remote_task(
     if result.success { Ok(result) } else { Err(result.message) }
 }
 
+const DEFAULT_RECOVERY_PROMPT: &str = "Continue where you left off and finish the task.";
 const RECOVERY_QUOTA_EXHAUSTED: &str = "Antigravity recovery quota exhausted";
 
 fn validate_fresh_recovery_quota(
@@ -1103,7 +1104,7 @@ pub async fn resume_task(
                 "An account restart interrupted background agent {agent_id} mid-turn. Inspect its latest progress and current state, then resume or replace it to finish the remaining work. Preserve completed work and verify the results of prior actions before retrying them. If the task is already finished, do not repeat it."
             )
         } else {
-            "Continue where you left off and finish the task.".to_string()
+            DEFAULT_RECOVERY_PROMPT.to_string()
         }
     });
 

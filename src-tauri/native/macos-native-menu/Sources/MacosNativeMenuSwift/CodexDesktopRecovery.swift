@@ -76,7 +76,7 @@ private func sendPoint(_ button: AXUIElement) -> CGPoint? {
     return nil
 }
 
-private func clickSend(_ button: AXUIElement, in app: NSRunningApplication) -> Bool {
+func clickVerifiedDesktopButton(_ button: AXUIElement, in app: NSRunningApplication) -> Bool {
     guard app.isActive, let point = sendPoint(button),
           let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
           let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
@@ -202,7 +202,7 @@ public func resumeCodexDesktop(_ pid: Int32, _ thread: UnsafePointer<CChar>,
                 continue
             }
             guard stillEligible(context) else { return 3 }
-            if let button = sendButton(in: live), hasRecoveryText(live, prompt), clickSend(button, in: app) {
+            if let button = sendButton(in: live), hasRecoveryText(live, prompt), clickVerifiedDesktopButton(button, in: app) {
                 return 0
             }
         } else {
