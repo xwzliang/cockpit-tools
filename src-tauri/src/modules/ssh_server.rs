@@ -1206,6 +1206,7 @@ pub fn build_antigravity_projection_bundle(
         },
         "auth_method": "consumer",
         "id_token": account.token.id_token,
+        "id_token_email": account.email,
     });
     let token_content = serde_json::to_string_pretty(&token_json)
         .map_err(|e| format!("序列化 Antigravity Token 失败: {}", e))?;
@@ -1227,6 +1228,7 @@ pub fn build_antigravity_projection_bundle(
         "account_email": account.email,
         "synced_at": now_timestamp(),
         "source": "cockpit-tools",
+        "projection_version": 2,
     });
     let marker_content = serde_json::to_string_pretty(&marker_json)
         .map_err(|e| format!("序列化 Antigravity 投影标记失败: {}", e))?;
@@ -1234,6 +1236,12 @@ pub fn build_antigravity_projection_bundle(
     let files = vec![
         AntigravityProjectionFile {
             relative_path: "jetski-standalone-oauth-token".to_string(),
+            mode: 0o600,
+            sha256: sha256_hex_bytes(token_content.as_bytes()),
+            content: token_content.clone(),
+        },
+        AntigravityProjectionFile {
+            relative_path: "antigravity-cli/antigravity-oauth-token".to_string(),
             mode: 0o600,
             sha256: sha256_hex_bytes(token_content.as_bytes()),
             content: token_content,
@@ -1348,7 +1356,7 @@ fn build_antigravity_upload_script(
 ) -> String {
     let mut payload = String::new();
     for file in bundle.files.iter().filter(|file| {
-        previous_hash.is_none() || file.relative_path == "jetski-standalone-oauth-token"
+        previous_hash.is_none() || file.relative_path != ".cockpit_antigravity_auth.json"
     }) {
         payload.push_str(&format!(
             "{}\t{:o}\t{}\t{}\n",
@@ -1372,11 +1380,16 @@ __COCKPIT_REFRESH_CHECK__
 refresh_status=0
 python3 "$tmp_dir/antigravity_ssh_refresh.py" snapshot "$antigravity_home" '{account_id}' {hash} "$payload_file" > "$previous_snapshot" || refresh_status=$?
 check_refresh_status "$refresh_status"
+cli_previous="$tmp_dir/previous-cli"
+if [ -f "$antigravity_home/antigravity-cli/antigravity-oauth-token" ]; then
+  cp "$antigravity_home/antigravity-cli/antigravity-oauth-token" "$cli_previous"
+fi
 "#
         )
     });
 
     let linux_keyring_script = include_str!("antigravity_ssh_keyring.py");
+    let cli_script = include_str!("antigravity_ssh_cli.py");
     let script = format!(
         r#"set -eu
 umask 077
@@ -1392,6 +1405,10 @@ rm -rf "$tmp_dir"
 mkdir -p "$tmp_dir"
 cleanup() {{ rm -rf "$tmp_dir"; }}
 trap cleanup EXIT INT TERM
+cat > "$tmp_dir/cli.py" <<'__COCKPIT_CLI__'
+{cli_script}
+__COCKPIT_CLI__
+cli_keyring_fallback=""
 payload_file="$tmp_dir/keyring-payload"
 if ! printf '%s' '{keyring_payload_b64}' | base64 -d > "$payload_file" 2>/dev/null; then
   printf '%s' '{keyring_payload_b64}' | base64 -D > "$payload_file"
@@ -1411,15 +1428,17 @@ cat <<'__COCKPIT_ANTIGRAVITY_PAYLOAD__' | while IFS='	' read -r rel mode expecte
 {payload}__COCKPIT_ANTIGRAVITY_PAYLOAD__
   [ -n "$rel" ] || continue
   case "$rel" in
-    jetski-standalone-oauth-token|.cockpit_antigravity_auth.json) ;;
+    jetski-standalone-oauth-token|antigravity-cli/antigravity-oauth-token|.cockpit_antigravity_auth.json) ;;
     *) printf 'invalid relative path: %s\n' "$rel" >&2; exit 4 ;;
   esac
+  mkdir -p "$tmp_dir/$(dirname -- "$rel")" "$antigravity_home/$(dirname -- "$rel")"
   tmp="$tmp_dir/$rel"
   target="$antigravity_home/$rel"
   if ! printf '%s' "$encoded" | base64 -d > "$tmp" 2>/dev/null; then
     printf '%s' "$encoded" | base64 -D > "$tmp"
   fi
-  chmod "$mode" "$tmp" 2>/dev/null || true
+  chmod 700 "$antigravity_home/$(dirname -- "$rel")"
+  chmod "$mode" "$tmp"
   mv "$tmp" "$target"
   chmod "$mode" "$target" 2>/dev/null || true
   if command -v sha256sum >/dev/null 2>&1; then
@@ -1446,8 +1465,8 @@ if [ "$(uname -s)" = Linux ]; then
   USER_BUS="/run/user/$(id -u)/bus"
   if [ ! -S "$USER_BUS" ]; then
     printf 'Linux keyring unavailable: log in to the remote desktop to start its session bus.\n' >&2
-    exit 6
-  fi
+    cli_keyring_fallback="--required"
+  else
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$USER_BUS"
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import dbus' 2>/dev/null; then
     cat > "$tmp_dir/keyring.py" <<'__COCKPIT_LINUX_KEYRING__'
@@ -1456,9 +1475,14 @@ __COCKPIT_LINUX_KEYRING__
     if [ -n "$previous_snapshot" ]; then
       keyring_status=0
       python3 "$tmp_dir/keyring.py" "$previous_snapshot" < "$payload_file" || keyring_status=$?
-      check_refresh_status "$keyring_status"
     else
-      python3 "$tmp_dir/keyring.py" < "$payload_file"
+      keyring_status=0
+      python3 "$tmp_dir/keyring.py" < "$payload_file" || keyring_status=$?
+    fi
+    if [ "$keyring_status" -eq 11 ]; then
+      cli_keyring_fallback="--required"
+    else
+      check_refresh_status "$keyring_status"
     fi
   elif command -v secret-tool >/dev/null 2>&1; then
     if [ -n "$previous_snapshot" ]; then
@@ -1476,48 +1500,41 @@ __COCKPIT_LINUX_KEYRING__
     printf 'Linux keyring sync needs python3-dbus or secret-tool on the remote host.\n' >&2
     exit 6
   fi
+  fi
 fi
 
 if [ -n "$previous_snapshot" ]; then
   if ! cmp -s "$antigravity_home/jetski-standalone-oauth-token" "$previous_snapshot"; then
     check_refresh_status 10
   fi
+  if [ -f "$cli_previous" ]; then
+    cmp -s "$antigravity_home/antigravity-cli/antigravity-oauth-token" "$cli_previous" || check_refresh_status 10
+  elif [ -f "$antigravity_home/antigravity-cli/antigravity-oauth-token" ]; then
+    check_refresh_status 10
+  fi
   install_projection
-  exit 0
 fi
 
-# Ensure agy CLI wrapper is in place so SSH terminals can access keyring auth
-for agy_dir in "$HOME/.local/bin" "/usr/local/bin"; do
-  if [ -f "$agy_dir/agy" ] && file "$agy_dir/agy" 2>/dev/null | grep -q 'ELF'; then
-    mv "$agy_dir/agy" "$agy_dir/agy.real"
-    cat > "$agy_dir/agy" << 'EOF_AGY'
-#!/usr/bin/env sh
-if [ -z "${{DBUS_SESSION_BUS_ADDRESS:-}}" ] && [ -S "/run/user/$(id -u)/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
-fi
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-REAL_BIN="$DIR/agy.real"
-if [ ! -x "$REAL_BIN" ]; then
-  REAL_BIN="$(which agy.real 2>/dev/null || true)"
-fi
-if [ -x "$REAL_BIN" ]; then
-  exec env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY "$REAL_BIN" "$@"
-fi
-exec "$0.real" "$@"
-EOF_AGY
-    chmod +x "$agy_dir/agy"
-  fi
-done
+# Preserve native SSH detection so current agy can use its file credential store.
+python3 "$tmp_dir/cli.py" $cli_keyring_fallback
+
 "#
     );
     script.replace("__COCKPIT_MACOS_KEYCHAIN__", &MACOS_KEYCHAIN_GUI_SCRIPT.replace("__PAYLOAD__", &keyring_payload_b64))
+}
+
+#[derive(PartialEq)]
+enum AntigravityUploadOutcome {
+    Skipped,
+    Desktop,
+    CliOnly,
 }
 
 async fn upload_and_verify_antigravity_bundle(
     server: &SshServer,
     bundle: &AntigravityAccountProjectionBundle,
     previous_hash: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<AntigravityUploadOutcome, String> {
     let script = build_antigravity_upload_script(bundle, previous_hash);
     let output = run_ssh(
         server,
@@ -1531,10 +1548,10 @@ async fn upload_and_verify_antigravity_bundle(
     if previous_hash.is_some()
         && output.lines().any(|line| line.trim() == "cockpit-antigravity-refresh-skipped")
     {
-        return Ok(false);
+        return Ok(AntigravityUploadOutcome::Skipped);
     }
     for file in bundle.files.iter().filter(|file| {
-        previous_hash.is_none() || file.relative_path == "jetski-standalone-oauth-token"
+        previous_hash.is_none() || file.relative_path != ".cockpit_antigravity_auth.json"
     }) {
         let verified = output
             .lines()
@@ -1546,7 +1563,12 @@ async fn upload_and_verify_antigravity_bundle(
             ));
         }
     }
-    Ok(true)
+    if output.lines().any(|line| line == "cockpit-antigravity-cli-only") {
+        logger::log_warn("[Antigravity SSH] CLI authentication verified; desktop keyring remains unavailable.");
+        Ok(AntigravityUploadOutcome::CliOnly)
+    } else {
+        Ok(AntigravityUploadOutcome::Desktop)
+    }
 }
 
 fn result_from_antigravity_status(
@@ -1753,8 +1775,10 @@ async fn sync_antigravity_account_to_server(
         let prepared = account::prepare_account_for_injection(&account.id).await?;
         let bundle = build_antigravity_projection_bundle(&prepared)
             .map_err(|e| format!("antigravity_bundle_failed: {}", sanitize_error(e)))?;
-        upload_and_verify_antigravity_bundle(&server, &bundle, None).await?;
-        reload_remote_antigravity_server(&server).await?;
+        let outcome = upload_and_verify_antigravity_bundle(&server, &bundle, None).await?;
+        if outcome == AntigravityUploadOutcome::Desktop {
+            reload_remote_antigravity_server(&server).await?;
+        }
         Ok::<_, String>(bundle)
     }
     .await;
@@ -1956,7 +1980,7 @@ async fn sync_antigravity_ssh_renewal(
     previous: &SshAntigravitySyncStatus,
 ) -> Result<Option<SshAntigravitySyncResult>, String> {
     validate_server(server)?;
-    if !upload_and_verify_antigravity_bundle(server, bundle, Some(&previous.bundle_hash)).await? {
+    if upload_and_verify_antigravity_bundle(server, bundle, Some(&previous.bundle_hash)).await? == AntigravityUploadOutcome::Skipped {
         return Ok(None);
     }
     // Remote task recovery uses synced_at as the account switch time.
@@ -2375,6 +2399,14 @@ esac
             assert!(output.contains(&renewed.files[0].sha256));
             assert_eq!(std::fs::read_to_string(&token_path).unwrap(), renewed.files[0].content);
             assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), marker);
+            let cli_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+            assert_eq!(std::fs::read_to_string(&cli_path).unwrap(), renewed.files[0].content);
+            std::fs::write(&cli_path, &latest.files[0].content).unwrap();
+            assert_eq!(run(&renewed, Some(original.bundle_hash.as_str())).trim(), "cockpit-antigravity-refresh-skipped");
+            assert_eq!(std::fs::read_to_string(&cli_path).unwrap(), latest.files[0].content);
+            std::fs::remove_file(&cli_path).unwrap();
+            assert_eq!(run(&renewed, Some(original.bundle_hash.as_str())).trim(), "cockpit-antigravity-refresh-skipped");
+            std::fs::write(&cli_path, &renewed.files[0].content).unwrap();
             // Retry after the upload succeeded but its acknowledgment was lost.
             assert!(run(&renewed, Some(original.bundle_hash.as_str())).contains(&renewed.files[0].sha256));
 
@@ -2395,6 +2427,67 @@ esac
                 assert_eq!(std::fs::read_to_string(home.join("keyring-operations")).unwrap(), "delete\n-s\n-U\n-U\n");
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_locked_keyring_requires_successful_cli_authentication() {
+        use std::io::Write;
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let root = std::env::temp_dir().join(format!("ag-cli-{}", Uuid::new_v4().simple()));
+        let bin = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, script) in [
+            ("uname", "#!/bin/sh\necho Linux\n"),
+            ("python3", r#"#!/bin/sh
+if [ "$*" = '-c import dbus' ]; then exit 0; fi
+case "$1" in */keyring.py) exit "${KEYRING_STATUS:-11}" ;; esac
+exec /usr/bin/python3 "$@"
+"#),
+            ("agy", r#"#!/bin/sh
+[ "$1 $2" = 'usage --json' ] || exit 2
+[ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || exit 3
+[ "${AGY_STATUS:-0}" = 0 ] || { echo 'private error'; exit 1; }
+printf '{"quota":{"remaining":0}}\n'
+"#),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = root.join("bus");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let bundle = build_antigravity_projection_bundle(&remote_account("managed", 100)).unwrap();
+        let run = |keyring: &str, agy: &str, bus: &std::path::Path| {
+            let script = build_antigravity_upload_script(&bundle, None)
+                .replace("USER_BUS=\"/run/user/$(id -u)/bus\"",
+                         &format!("USER_BUS=\"{}\"", bus.display()));
+            let mut child = std::process::Command::new("sh")
+                .args(["-s", "--", "~/.gemini"])
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("KEYRING_STATUS", keyring).env("AGY_STATUS", agy)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().unwrap();
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let ok = run("11", "0", &socket);
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert!(String::from_utf8_lossy(&ok.stdout).contains("cockpit-antigravity-cli-authenticated"));
+        assert!(String::from_utf8_lossy(&ok.stderr).contains("Desktop keyring unavailable"));
+        let cli = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        assert_eq!(std::fs::read_to_string(&cli).unwrap(), bundle.files[0].content);
+        assert_eq!(std::fs::metadata(&cli).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(cli.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!run("11", "1", &socket).status.success());
+        assert!(!run("1", "0", &socket).status.success());
+        assert!(run("11", "0", &root.join("no-bus")).status.success());
+        std::fs::remove_file(bin.join("agy")).unwrap();
+        assert!(!run("11", "0", &socket).status.success());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2541,7 +2634,7 @@ esac
         let bundle = build_antigravity_projection_bundle(&account).unwrap();
         assert_eq!(bundle.account_id, "test_id");
         assert_eq!(bundle.account_email, "user@example.com");
-        assert_eq!(bundle.files.len(), 2);
+        assert_eq!(bundle.files.len(), 3);
 
         let oauth_file = bundle
             .files
@@ -2552,6 +2645,11 @@ esac
         assert!(oauth_file.content.contains("test_access_token"));
         assert!(oauth_file.content.contains("test_refresh_token"));
         assert!(oauth_file.content.contains("consumer"));
+        let cli_file = bundle.files.iter().find(|f| f.relative_path == "antigravity-cli/antigravity-oauth-token").unwrap();
+        assert_eq!(cli_file.content, oauth_file.content);
+        assert_eq!(cli_file.mode, 0o600);
+        let content: serde_json::Value = serde_json::from_str(&cli_file.content).unwrap();
+        assert_eq!(content["id_token_email"], "user@example.com");
 
         let marker_file = bundle
             .files

@@ -69,7 +69,7 @@ if __name__ == "__main__":
     except dbus.DBusException as error:
         # D-Bus error messages can contain method arguments. Report only the error name.
         print(f"Linux keyring sync failed ({error.get_dbus_name()}). Check the remote desktop keyring.", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(11 if error.get_dbus_name() == "org.freedesktop.Secret.Error.IsLocked" else 1)
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

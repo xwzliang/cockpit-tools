@@ -11,6 +11,7 @@ from pathlib import Path
 
 SKIPPED = 10
 TOKEN_FILE = "jetski-standalone-oauth-token"
+CLI_TOKEN_FILE = "antigravity-cli/antigravity-oauth-token"
 
 
 def read_token(payload):
@@ -50,12 +51,18 @@ def read_projection(home, expected_account, expected_hash, incoming):
     except FileNotFoundError:
         return None
 
-    # A reauthorization may change the refresh token. Allow that update from
-    # the last verified projection, but still check the live keyring separately.
-    file_hash = hashlib.sha256(previous).hexdigest().encode("ascii")
-    bundle_hash = hashlib.sha256(TOKEN_FILE.encode() + b"\0" + file_hash + b"\0").hexdigest()
-    baseline = previous if bundle_hash == expected_hash else incoming
-    if may_refresh_keyring(previous, baseline, incoming):
+    snapshots = [(TOKEN_FILE, previous)]
+    try:
+        snapshots.append((CLI_TOKEN_FILE, (home / CLI_TOKEN_FILE).read_bytes()))
+    except FileNotFoundError:
+        if marker.get("projection_version", 1) >= 2:
+            # A removed CLI credential may indicate a deliberate logout.
+            return None
+    digest = hashlib.sha256()
+    for name, payload in snapshots:
+        digest.update(name.encode() + b"\0" + hashlib.sha256(payload).hexdigest().encode() + b"\0")
+    baseline = previous if digest.hexdigest() == expected_hash else incoming
+    if all(may_refresh_keyring(payload, baseline, incoming) for _, payload in snapshots):
         return previous
     return None
 
