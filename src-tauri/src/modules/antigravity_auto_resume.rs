@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod desktop;
+mod terminal;
 use crate::models::ssh_server::SshServer;
 use crate::modules::{config, logger, ssh_server};
 use chrono::{DateTime, Utc};
@@ -43,6 +46,8 @@ pub struct InterruptedAntigravityTask {
     pub error_message: Option<String>,
     #[serde(default)]
     pub resets_at: Option<i64>,
+    #[serde(default)]
+    pub reported_reset_at: Option<i64>,
     #[serde(default)]
     pub reset_window_minutes: Option<i64>,
     #[serde(default)]
@@ -249,7 +254,8 @@ pub async fn has_running_tasks_before_switch() -> Result<bool, String> {
 }
 
 const PYTHON_REMOTE_PROBE: &str = r#"
-import os, sys, glob, json, sqlite3, time, tempfile, shutil
+import os, sys, glob, json, sqlite3, time, tempfile, shutil, re
+from pathlib import Path
 
 def parse_iso_time(s):
     if not s: return 0
@@ -259,6 +265,63 @@ def parse_iso_time(s):
         return int(dt.timestamp())
     except:
         return 0
+
+def message_field(data, number):
+    pos = 0
+    def varint():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 64, 7):
+            b = data[pos]
+            pos += 1
+            value |= (b & 127) << shift
+            if b < 128: return value
+        raise ValueError()
+    while pos < len(data):
+        tag = varint()
+        wire = tag & 7
+        if wire == 0: varint()
+        elif wire == 1: pos += 8
+        elif wire == 5: pos += 4
+        elif wire == 2:
+            size = varint()
+            if pos + size > len(data): break
+            if tag >> 3 == number: return data[pos:pos+size]
+            pos += size
+        else: break
+    return b''
+
+def latest_step(root, cid, last):
+    # Keep raw HTTP diagnostics on the host. Return only the public message
+    # and reset metadata from a terminal ERROR_MESSAGE (protobuf type 17).
+    path = Path(root, 'conversations', cid + '.db')
+    if Path(cid).name != cid or not path.is_file(): return last
+    try:
+        mode = '?mode=ro' if Path(str(path)+'-wal').exists() else '?immutable=1'
+        db = sqlite3.connect(path.resolve().as_uri()+mode, uri=True)
+        try:
+            row = db.execute('SELECT idx,step_type,step_payload FROM steps ORDER BY idx DESC LIMIT 1').fetchone()
+        finally:
+            db.close()
+        if not row: return last
+        idx, kind, payload = row
+        previous = (last or {}).get('step_index', -1)
+        if idx < previous: return last
+        if kind != 17: return last if idx == previous else None
+        payload = payload or b''
+        try:
+            message = message_field(message_field(message_field(payload, 24), 3), 1).decode()
+        except (IndexError, ValueError):
+            message = ''
+        details = payload.decode(errors='replace')
+        match = re.search(r'"quotaResetTimeStamp"\s*:\s*"([^"]+)"', details, re.I)
+        return dict(type='ERROR_MESSAGE', database_error=True, content=message[:250] or 'Antigravity reported a terminal error',
+                    quota=is_quota(details), reset=parse_iso_time(match[1]) if match else None)
+    except (OSError, sqlite3.Error, TypeError):
+        return last
+
+def is_quota(text):
+    return text.lstrip().startswith('429') or any(k in text.lower() for k in ['quota', 'resource_exhausted', 'resourceexhausted', 'rate limit', 'rate_limit', 'usage limit', 'http 429', 'code 429', 'too many requests', 'capacity'])
 
 def unfinished_background_turn(steps):
     # DONE describes one step, not the whole agent turn. Tool results and
@@ -348,6 +411,7 @@ def check_task():
                     except:
                         pass
                 
+                last_step = latest_step(root_dir, cid, last_step)
                 is_interrupted = False
                 error_message = None
                 is_quota_limited = False
@@ -357,11 +421,11 @@ def check_task():
                     err = last_step.get('error') or ''
                     content = str(last_step.get('content', ''))
                     
-                    if st == 'ERROR' or err or last_step.get('type') == 'ERROR_MESSAGE' or (last_step.get('type') == 'SYSTEM_MESSAGE' and 'RESOURCE_EXHAUSTED' in content):
+                    if st == 'ERROR' or err or last_step.get('type') == 'ERROR_MESSAGE' or (last_step.get('type') == 'SYSTEM_MESSAGE' and is_quota(content)):
                         is_interrupted = True
                         error_message = err or content[:250]
                         combined = (str(err) + ' ' + content).lower()
-                        if any(k in combined for k in ['quota', 'resource_exhausted', 'rate limit', 'rate_limit', 'usage limit', '429', 'capacity']):
+                        if last_step.get('quota') or is_quota(combined):
                             is_quota_limited = True
                 
                 if not is_interrupted and (not_fully_idle or c_status == 'CASCADE_RUN_STATUS_RUNNING') and killed:
@@ -385,7 +449,9 @@ def check_task():
                     is_interrupted and not killed
                     and not not_fully_idle and c_status == 'CASCADE_RUN_STATUS_IDLE'
                 )
-                if (is_interrupted and is_quota_limited) or error_interrupted or restart_interrupted:
+                legacy_quota = (is_quota_limited and not last_step.get('database_error')
+                                and not not_fully_idle and c_status == 'CASCADE_RUN_STATUS_IDLE')
+                if legacy_quota or error_interrupted or restart_interrupted:
                     if cid in seen_ids:
                         continue
                     seen_ids.add(cid)
@@ -414,6 +480,7 @@ def check_task():
                         'status': 'usage_limited' if is_quota_limited and not restart_interrupted else 'blocked',
                         'error_message': error_message,
                         'resets_at': None,
+                        'reported_reset_at': None if restart_interrupted else (last_step or {}).get('reset'),
                         'reset_window_minutes': None,
                         'updated_at': parse_iso_time(last_mod_str),
                         'can_resume': False
@@ -436,12 +503,17 @@ fn parse_iso_datetime_to_ts(iso: &str) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
         return Some(dt.timestamp());
     }
-    // Try formats like 2026-10-05 06:00:00 or without Z
-    let cleaned = iso.replace('Z', "+00:00");
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&cleaned) {
-        return Some(dt.timestamp());
-    }
-    None
+    DateTime::parse_from_str(iso, "%Y-%m-%d %H:%M:%S%.f%:z").ok().map(|dt| dt.timestamp())
+}
+
+fn waiting_for_reset(task: &InterruptedAntigravityTask, now: i64) -> bool {
+    task.reported_reset_at.is_some_and(|reset| reset > now)
+}
+
+fn apply_quota(task: &mut InterruptedAntigravityTask, account_reset: Option<i64>, available: bool) {
+    let waiting = waiting_for_reset(task, Utc::now().timestamp());
+    task.resets_at = if waiting { task.reported_reset_at } else { account_reset };
+    task.can_resume = available && !waiting;
 }
 
 /// 获取当前 Antigravity 账号的配额重置时间戳（秒）
@@ -486,16 +558,18 @@ fn get_current_antigravity_quota_resets_at() -> (Option<i64>, bool) {
 }
 
 pub fn detect_local_tasks() -> Vec<InterruptedAntigravityTask> {
-    let mut tasks = Vec::new();
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return tasks,
-    };
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
 
     let (earliest_resets_at, current_can_resume) = get_current_antigravity_quota_resets_at();
     let now_ts = Utc::now().timestamp();
     let excluded_ids = load_excluded_task_ids();
 
+    detect_in_home(&home, earliest_resets_at, current_can_resume, now_ts, &excluded_ids)
+}
+
+fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, current_can_resume: bool,
+                  now_ts: i64, excluded_ids: &HashSet<String>) -> Vec<InterruptedAntigravityTask> {
+    let mut tasks = Vec::new();
     let db_paths = vec![
         home.join(".gemini").join("antigravity").join("conversation_summaries.db"),
         home.join(".gemini").join("antigravity-cli").join("conversation_summaries.db"),
@@ -547,78 +621,33 @@ pub fn detect_local_tasks() -> Vec<InterruptedAntigravityTask> {
                 continue;
             }
 
-            // Check transcript file
-            let transcript_path = root_dir.join("brain").join(&cid).join(".system_generated").join("logs").join("transcript.jsonl");
-            let mut last_step_status: Option<String> = None;
-            let mut error_msg: Option<String> = None;
-            let mut is_quota_limited = false;
-            let mut explicit_error = false;
-            let mut last_step_created_at_ts: Option<i64> = None;
+            let Some(updated_at) = last_mod_str.as_deref().and_then(parse_iso_datetime_to_ts) else { continue };
+            if updated_at < now_ts - 7 * 86400 || status_opt.as_deref() != Some("CASCADE_RUN_STATUS_IDLE")
+                || not_fully_idle == Some(1) || killed == Some(1) { continue; }
 
-            if transcript_path.exists() {
-                if let Ok(content) = std::fs::read(&transcript_path) {
-                    let text = String::from_utf8_lossy(&content);
-                    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-                    if let Some(last_line) = lines.last() {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(last_line) {
-                            last_step_status = val.get("status").and_then(|s| s.as_str()).map(str::to_string);
-                            let err_str = val.get("error").and_then(|e| e.as_str()).filter(|e| !e.is_empty());
-                            let content_str = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                            let created_at_str = val.get("created_at").and_then(|c| c.as_str());
-                            if let Some(c_at) = created_at_str {
-                                last_step_created_at_ts = parse_iso_datetime_to_ts(c_at);
-                            }
-
-                            explicit_error = last_step_status.as_deref() == Some("ERROR") || err_str.is_some()
-                                || val.get("type").and_then(|v| v.as_str()) == Some("ERROR_MESSAGE");
-                            if explicit_error
-                                || (val.get("type").and_then(|v| v.as_str()) == Some("SYSTEM_MESSAGE") && content_str.contains("RESOURCE_EXHAUSTED")) {
-                                error_msg = err_str.map(str::to_string).or_else(|| {
-                                    if !content_str.is_empty() {
-                                        Some(content_str.chars().take(250).collect())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let combined = format!("{} {}", err_str.unwrap_or(""), content_str).to_lowercase();
-                                if ["quota", "resource_exhausted", "rate limit", "rate_limit", "usage limit", "429", "capacity"]
-                                    .iter()
-                                    .any(|k| combined.contains(k))
-                                {
-                                    is_quota_limited = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // If last step was modified in the last 20 seconds and finished cleanly (not ERROR), it is actively running in real-time
-            if let Some(ts) = last_step_created_at_ts {
-                if now_ts - ts < 20 && last_step_status.as_deref() != Some("ERROR") && !is_quota_limited && !explicit_error {
-                    continue;
-                }
-            }
-
-            let mut is_interrupted = false;
-            let c_status = status_opt.as_deref().unwrap_or("");
-            let not_idle = not_fully_idle.unwrap_or(0) == 1;
-            let is_killed = killed.unwrap_or(0) == 1;
-
-            if explicit_error || error_msg.is_some() {
-                is_interrupted = true;
-            } else if (not_idle || c_status == "CASCADE_RUN_STATUS_RUNNING") && is_killed {
-                is_interrupted = true;
-                if error_msg.is_none() {
-                    error_msg = Some("任务在执行过程中被终止中断".to_string());
-                }
-            }
-
-            let error_interrupted = explicit_error && !is_killed && !not_idle
-                && c_status == "CASCADE_RUN_STATUS_IDLE"
-                && last_mod_str.as_deref().and_then(parse_iso_datetime_to_ts)
-                    .is_some_and(|updated| updated >= now_ts - 7 * 86400);
-            if is_interrupted && (is_quota_limited || error_interrupted) {
+            let transcript_path = root_dir.join("brain").join(&cid).join(".system_generated/logs/transcript.jsonl");
+            let last = std::fs::read_to_string(transcript_path).ok().and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(text.lines().rev().find(|s| !s.trim().is_empty())?).ok()
+            });
+            let index = last.as_ref().and_then(|v| v["step_index"].as_i64());
+            let db_step = terminal::latest(root_dir, &cid, updated_at);
+            // A newer successful step supersedes any older failure in either source.
+            let failure = match db_step {
+                Some(step) if index.is_none_or(|i| step.index > i) => step.error,
+                Some(step) if index == Some(step.index) && step.error.is_some() => step.error,
+                _ => last.and_then(|v| {
+                    let err = v["error"].as_str().unwrap_or_default();
+                    let content = v["content"].as_str().unwrap_or_default();
+                    let combined = format!("{err} {content}");
+                    let quota = terminal::quota(&combined);
+                    if v["status"] != "ERROR" && err.is_empty() && v["type"] != "ERROR_MESSAGE"
+                        && !(v["type"] == "SYSTEM_MESSAGE" && quota) { return None; }
+                    let message = if err.is_empty() { content } else { err };
+                    let at = v["created_at"].as_str().and_then(parse_iso_datetime_to_ts).unwrap_or(updated_at);
+                    Some((message.chars().take(250).collect(), quota, terminal::reset(&combined, at)))
+                }),
+            };
+            if let Some((message, is_quota_limited, reported_reset_at)) = failure {
                 seen_ids.insert(cid.clone());
 
                 let mut cwd = None;
@@ -637,15 +666,10 @@ pub fn detect_local_tasks() -> Vec<InterruptedAntigravityTask> {
                     .or_else(|| preview_opt.as_ref().filter(|p| !p.trim().is_empty()).cloned())
                     .unwrap_or_else(|| cid.clone());
 
-                let updated_at = last_mod_str
-                    .as_deref()
-                    .and_then(parse_iso_datetime_to_ts)
-                    .unwrap_or(now_ts);
-
                 let task_id = format!("local:{}", cid);
                 let is_excluded = excluded_ids.contains(&task_id);
 
-                tasks.push(InterruptedAntigravityTask {
+                let mut task = InterruptedAntigravityTask {
                     id: task_id,
                     source: "local".to_string(),
                     server_id: None,
@@ -659,13 +683,16 @@ pub fn detect_local_tasks() -> Vec<InterruptedAntigravityTask> {
                     cwd,
                     model: None,
                     status: if is_quota_limited { "usage_limited" } else { "blocked" }.to_string(),
-                    error_message: error_msg,
+                    error_message: Some(message),
+                    reported_reset_at,
                     resets_at: earliest_resets_at,
                     reset_window_minutes: None,
                     updated_at,
                     can_resume: current_can_resume,
                     is_excluded,
-                });
+                };
+                apply_quota(&mut task, earliest_resets_at, current_can_resume);
+                tasks.push(task);
             }
         }
     }
@@ -705,13 +732,15 @@ pub async fn detect_remote_tasks(server: &SshServer) -> Result<Vec<InterruptedAn
     let (earliest_resets_at, current_can_resume) = get_current_antigravity_quota_resets_at();
 
     for task in &mut tasks {
+        if task.reported_reset_at.is_none() {
+            task.reported_reset_at = terminal::reset(task.error_message.as_deref().unwrap_or_default(), task.updated_at);
+        }
         task.id = format!("ssh:{}:{}", server.id, task.thread_id);
         task.server_id = Some(server.id.clone());
         task.server_name = Some(server.name.clone());
         task.is_excluded = excluded_ids.contains(&task.id);
         if task.status == "usage_limited" || task.status == "blocked" {
-            task.resets_at = earliest_resets_at;
-            task.can_resume = current_can_resume;
+            apply_quota(task, earliest_resets_at, current_can_resume);
         }
     }
 
@@ -762,8 +791,7 @@ pub async fn detect_all_interrupted_tasks() -> Vec<InterruptedAntigravityTask> {
     all_tasks.retain(|t| !dismissed_ids.contains(&t.id) && !dismissed_ids.contains(&t.thread_id));
 
     for task in &mut all_tasks {
-        task.resets_at = earliest_resets_at;
-        task.can_resume = current_can_resume;
+        apply_quota(task, earliest_resets_at, current_can_resume);
         task.is_excluded = excluded_ids.contains(&task.id) || excluded_ids.contains(&task.thread_id);
     }
 
@@ -825,7 +853,8 @@ fn find_local_ls_port() -> Option<u16> {
     None
 }
 
-async fn resume_local_task(thread_id: &str, prompt: &str) -> Result<ResumeTaskResult, String> {
+async fn resume_local_task(task: &InterruptedAntigravityTask, prompt: &str, _token: Option<u64>) -> Result<ResumeTaskResult, String> {
+    let thread_id = task.thread_id.as_str();
     let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
     let agentapi_bin = home.join(".gemini").join("antigravity").join("bin").join("agentapi");
 
@@ -854,6 +883,19 @@ async fn resume_local_task(thread_id: &str, prompt: &str) -> Result<ResumeTaskRe
                     logger::log_warn(&format!("[AntigravityAutoResume] agentapi 执行失败: {}", err));
                 }
             }
+        }
+    }
+
+    // Desktop and CLI have separate conversation stores. Starting agy cannot
+    // confirm delivery to a desktop-owned conversation.
+    #[cfg(target_os = "macos")]
+    {
+        let root = home.join(".gemini/antigravity");
+        if terminal::latest(&root, thread_id, task.updated_at).is_some_and(|step| step.error.is_some()) {
+            let task = task.clone();
+            let prompt = prompt.to_owned();
+            return tokio::task::spawn_blocking(move || desktop::resume(root, &task, &prompt, _token))
+                .await.map_err(|e| e.to_string())?;
         }
     }
 
@@ -1042,6 +1084,9 @@ pub async fn resume_task(
     custom_prompt: Option<String>,
     trigger_type: &str,
 ) -> Result<ResumeTaskResult, String> {
+    if waiting_for_reset(task, Utc::now().timestamp()) {
+        return Err("Antigravity quota has not reset yet".into());
+    }
     if trigger_type != "auto" {
         crate::modules::auto_restore_countdown::cancel("antigravity", &task.id);
     }
@@ -1063,7 +1108,7 @@ pub async fn resume_task(
     });
 
     let res = if task.source == "local" {
-        resume_local_task(&task.thread_id, &prompt).await
+        resume_local_task(task, &prompt, countdown_token.filter(|_| trigger_type == "auto")).await
     } else if task.source == "ssh" {
         let server_id = task
             .server_id
@@ -1149,7 +1194,7 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
     let tasks = detect_all_interrupted_tasks().await;
 
     for task in tasks {
-        if task.is_excluded {
+        if task.is_excluded || waiting_for_reset(&task, Utc::now().timestamp()) {
             continue;
         }
 
@@ -1164,7 +1209,7 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
         // Re-detect after the minute: completed or newly active tasks must not restart.
         let still_interrupted = detect_all_interrupted_tasks().await.into_iter()
             .any(|current| current.id == task.id && current.updated_at == task.updated_at
-                && !current.is_excluded);
+                && !current.is_excluded && !waiting_for_reset(&current, Utc::now().timestamp()));
         if !countdown.valid() || !auto_restore_allowed(&task) || !still_interrupted { continue; }
         let now_ts = Utc::now().timestamp();
         // Deduplication check: avoid triggering repeatedly within 30 minutes
@@ -1197,8 +1242,8 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
                 ));
 
                 let title = "Antigravity 任务已自动恢复";
-                let display_title = if task.title.len() > 50 {
-                    format!("{}...", &task.title[..47])
+                let display_title = if task.title.chars().count() > 50 {
+                    format!("{}...", task.title.chars().take(47).collect::<String>())
                 } else {
                     task.title.clone()
                 };

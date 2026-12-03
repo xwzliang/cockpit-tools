@@ -207,6 +207,7 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     {
+        println!("cargo:rerun-if-changed=native/macos-native-menu/Sources");
         SwiftLinker::new("12.0")
             .with_package("MacosNativeMenuSwift", "native/macos-native-menu")
             .link();

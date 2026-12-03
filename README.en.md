@@ -21,6 +21,14 @@ A **universal AI IDE account management tool**, currently supporting **Antigravi
 
 ---
 
+## Antigravity interruption recovery
+
+With automatic restore enabled, Cockpit checks recent idle conversations locally and on configured SSH hosts. It compares the last transcript entry with the latest saved conversation step. This catches terminal network, quota, and provider errors even when Antigravity omits them from the transcript. A later successful step clears the interruption.
+
+When Antigravity reports a quota reset, Cockpit waits until that time before starting its cancellable one-minute countdown. It checks the conversation again and refreshes account quota before sending. Recovery can take longer if quota is still exhausted or the refresh fails.
+
+On macOS, if the local API cannot resume a desktop conversation, keep that chat open in Antigravity and allow Cockpit Tools under **System Settings → Privacy & Security → Accessibility**. The desktop fallback checks the chat ID, leaves existing drafts alone, and confirms the new user turn in conversation history. A confirmed continuation means the prompt was recorded. The task itself can still encounter another error.
+
 ## macOS Quick Build & Install
 
 The repository includes out-of-the-box scripts for automated building, signing, and installation on macOS:
