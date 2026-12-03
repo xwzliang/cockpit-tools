@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod desktop;
 mod terminal;
+use crate::models::quota::{ModelQuota, QuotaData};
 use crate::models::ssh_server::SshServer;
 use crate::modules::{config, logger, ssh_server};
 use chrono::{DateTime, Utc};
@@ -315,7 +316,8 @@ def latest_step(root, cid, last):
             message = ''
         details = payload.decode(errors='replace')
         match = re.search(r'"quotaResetTimeStamp"\s*:\s*"([^"]+)"', details, re.I)
-        return dict(type='ERROR_MESSAGE', database_error=True, content=message[:250] or 'Antigravity reported a terminal error',
+        model = re.search(r'"model"\s*:\s*"([A-Za-z0-9._-]+)"', details)
+        return dict(type='ERROR_MESSAGE', database_error=True, failed_model=model[1] if model else None, content=message[:250] or 'Antigravity reported a terminal error',
                     quota=is_quota(details), reset=parse_iso_time(match[1]) if match else None)
     except (OSError, sqlite3.Error, TypeError):
         return last
@@ -479,7 +481,7 @@ def check_task():
                         'title': display_title,
                         'objective': preview,
                         'cwd': cwd,
-                        'model': None,
+                        'model': None if restart_interrupted else (last_step or {}).get('failed_model'),
                         'status': 'usage_limited' if is_quota_limited and not restart_interrupted else 'blocked',
                         'error_message': error_message,
                         'resets_at': None,
@@ -513,64 +515,55 @@ fn waiting_for_reset(task: &InterruptedAntigravityTask, now: i64) -> bool {
     task.reported_reset_at.is_some_and(|reset| reset > now)
 }
 
-fn apply_quota(task: &mut InterruptedAntigravityTask, account_reset: Option<i64>, available: bool) {
-    let waiting = waiting_for_reset(task, Utc::now().timestamp());
-    task.resets_at = if waiting { task.reported_reset_at } else { account_reset };
-    task.can_resume = available && !waiting;
+// Only narrow the check when the response identifies the exact model or
+// contains both of its shared windows. Unknown models retain the account guard.
+fn recovery_limits<'a>(quota: &'a QuotaData, model: Option<&str>) -> Vec<&'a ModelQuota> {
+    let all = || quota.models.iter().collect();
+    let Some(name) = model else { return all() };
+    let (short, weekly) = if name.starts_with("gemini-") {
+        (["gemini-5h", "gemini:5h"], ["gemini-weekly", "gemini:weekly"])
+    } else if name.starts_with("claude-") {
+        (["3p-5h", "claude:5h"], ["3p-weekly", "claude:weekly"])
+    } else {
+        return all();
+    };
+    let has = |ids: &[&str]| quota.models.iter().any(|m| ids.contains(&m.name.as_str()));
+    if !has(&[name]) && !(has(&short) && has(&weekly)) {
+        return all();
+    }
+    quota.models.iter().filter(|m| m.name == name || short.contains(&m.name.as_str())
+        || weekly.contains(&m.name.as_str())).collect()
 }
 
-/// 获取当前 Antigravity 账号的配额重置时间戳（秒）
-fn get_current_antigravity_quota_resets_at() -> (Option<i64>, bool) {
-    let accounts = match crate::modules::account::list_accounts() {
-        Ok(list) => list,
-        Err(_) => return (None, true),
-    };
-    let current_id = match crate::modules::account::get_current_account_id() {
-        Ok(Some(id)) => id,
-        _ => return (None, true),
-    };
-    let current_acc = accounts.into_iter().find(|a| a.id == current_id);
-    let Some(acc) = current_acc else {
-        return (None, true);
-    };
-    let Some(ref quota) = acc.quota else {
-        return (None, true);
-    };
+fn current_quota() -> Option<QuotaData> {
+    crate::modules::account::get_current_account().ok().flatten()?.quota
+}
 
-    if quota.is_forbidden {
-        return (None, false);
+fn apply_quota(task: &mut InterruptedAntigravityTask, quota: Option<&QuotaData>) {
+    let now = Utc::now().timestamp();
+    if waiting_for_reset(task, now) {
+        task.resets_at = task.reported_reset_at;
+        task.can_resume = false;
+        return;
     }
-
-    let now_ts = Utc::now().timestamp();
-    let mut earliest_reset: Option<i64> = None;
-    let mut has_exhausted_model = false;
-
-    for model in &quota.models {
-        if model.percentage <= 0 {
-            has_exhausted_model = true;
-            if let Some(ts) = parse_iso_datetime_to_ts(&model.reset_time) {
-                if ts > now_ts && (earliest_reset.is_none() || Some(ts) < earliest_reset) {
-                    earliest_reset = Some(ts);
-                }
-            }
-        }
-    }
-
-    let can_resume = !has_exhausted_model || earliest_reset.map(|r| now_ts >= r).unwrap_or(true);
-    (earliest_reset, can_resume)
+    task.resets_at = quota.and_then(|q| recovery_limits(q, task.model.as_deref()).into_iter()
+        .filter(|m| m.percentage <= 0)
+        .filter_map(|m| parse_iso_datetime_to_ts(&m.reset_time))
+        .filter(|ts| *ts > now).max());
+    task.can_resume = task.resets_at.is_none() && !quota.is_some_and(|q| q.is_forbidden);
 }
 
 pub fn detect_local_tasks() -> Vec<InterruptedAntigravityTask> {
     let Some(home) = dirs::home_dir() else { return Vec::new() };
 
-    let (earliest_resets_at, current_can_resume) = get_current_antigravity_quota_resets_at();
+    let quota = current_quota();
     let now_ts = Utc::now().timestamp();
     let excluded_ids = load_excluded_task_ids();
 
-    detect_in_home(&home, earliest_resets_at, current_can_resume, now_ts, &excluded_ids)
+    detect_in_home(&home, quota.as_ref(), now_ts, &excluded_ids)
 }
 
-fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, current_can_resume: bool,
+fn detect_in_home(home: &std::path::Path, quota: Option<&QuotaData>,
                   now_ts: i64, excluded_ids: &HashSet<String>) -> Vec<InterruptedAntigravityTask> {
     let mut tasks = Vec::new();
     let db_paths = vec![
@@ -634,6 +627,8 @@ fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, curre
             });
             let index = last.as_ref().and_then(|v| v["step_index"].as_i64());
             let db_step = terminal::latest(root_dir, &cid, updated_at);
+            let model = db_step.as_ref().filter(|step| index.is_none_or(|i| step.index >= i))
+                .and_then(|step| step.model.clone());
             // A newer successful step supersedes any older failure in either source.
             let failure = match db_step {
                 Some(step) if index.is_none_or(|i| step.index > i) => step.error,
@@ -688,17 +683,17 @@ fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, curre
                     title,
                     objective: preview_opt,
                     cwd,
-                    model: None,
+                    model,
                     status: if is_quota_limited { "usage_limited" } else { "blocked" }.to_string(),
                     error_message: Some(message),
                     reported_reset_at,
-                    resets_at: earliest_resets_at,
+                    resets_at: None,
                     reset_window_minutes: None,
                     updated_at,
-                    can_resume: current_can_resume,
+                    can_resume: false,
                     is_excluded,
                 };
-                apply_quota(&mut task, earliest_resets_at, current_can_resume);
+                apply_quota(&mut task, quota);
                 tasks.push(task);
             }
         }
@@ -736,7 +731,7 @@ pub async fn detect_remote_tasks(server: &SshServer) -> Result<Vec<InterruptedAn
         .map_err(|e| format!("解析 SSH 服务器【{}】Antigravity 任务返回失败: {}", server.name, e))?;
 
     let excluded_ids = load_excluded_task_ids();
-    let (earliest_resets_at, current_can_resume) = get_current_antigravity_quota_resets_at();
+    let quota = current_quota();
 
     for task in &mut tasks {
         if task.reported_reset_at.is_none() {
@@ -747,7 +742,7 @@ pub async fn detect_remote_tasks(server: &SshServer) -> Result<Vec<InterruptedAn
         task.server_name = Some(server.name.clone());
         task.is_excluded = excluded_ids.contains(&task.id);
         if task.status == "usage_limited" || task.status == "blocked" {
-            apply_quota(task, earliest_resets_at, current_can_resume);
+            apply_quota(task, quota.as_ref());
         }
     }
 
@@ -791,14 +786,14 @@ pub async fn detect_all_interrupted_tasks() -> Vec<InterruptedAntigravityTask> {
         }
     }
 
-    let (earliest_resets_at, current_can_resume) = get_current_antigravity_quota_resets_at();
+    let quota = current_quota();
     let excluded_ids = load_excluded_task_ids();
     let dismissed_ids = load_dismissed_task_ids();
 
     all_tasks.retain(|t| !dismissed_ids.contains(&t.id) && !dismissed_ids.contains(&t.thread_id));
 
     for task in &mut all_tasks {
-        apply_quota(task, earliest_resets_at, current_can_resume);
+        apply_quota(task, quota.as_ref());
         task.is_excluded = excluded_ids.contains(&task.id) || excluded_ids.contains(&task.thread_id);
     }
 
@@ -1049,10 +1044,11 @@ const RECOVERY_QUOTA_EXHAUSTED: &str = "Antigravity recovery quota exhausted";
 fn validate_fresh_recovery_quota(
     quota: &crate::models::quota::QuotaData,
     has_fetch_error: bool,
+    model: Option<&str>,
 ) -> Result<(), String> {
     // A passed reset time is not evidence of usable quota; only the fresh
     // percentages can authorize a recovery launch.
-    if quota.is_forbidden || quota.models.iter().any(|model| model.percentage <= 0) {
+    if quota.is_forbidden || recovery_limits(quota, model).iter().any(|m| m.percentage <= 0) {
         return Err(RECOVERY_QUOTA_EXHAUSTED.to_string());
     }
     if has_fetch_error || quota.quota_summary_stale || quota.models.is_empty() {
@@ -1061,7 +1057,7 @@ fn validate_fresh_recovery_quota(
     Ok(())
 }
 
-async fn confirm_current_recovery_quota() -> Result<(), String> {
+async fn confirm_current_recovery_quota(model: Option<&str>) -> Result<(), String> {
     let mut account = crate::modules::account::get_current_account()?
         .ok_or_else(|| "No current Antigravity account; recovery deferred".to_string())?;
     let quota = crate::modules::account::fetch_quota_with_fresh_token(&mut account, true)
@@ -1074,7 +1070,7 @@ async fn confirm_current_recovery_quota() -> Result<(), String> {
         return Err("Antigravity account changed during quota refresh; recovery deferred".to_string());
     }
     crate::modules::websocket::broadcast_data_changed("quota_refreshed");
-    validate_fresh_recovery_quota(&quota, account.quota_error.is_some())
+    validate_fresh_recovery_quota(&quota, account.quota_error.is_some(), model)
 }
 
 fn auto_restore_allowed(task: &InterruptedAntigravityTask) -> bool {
@@ -1099,7 +1095,7 @@ pub async fn resume_task(
         crate::modules::auto_restore_countdown::cancel("antigravity", &task.id);
     }
     let countdown_token = crate::modules::auto_restore_countdown::token("antigravity", &task.id);
-    confirm_current_recovery_quota().await?;
+    confirm_current_recovery_quota(task.model.as_deref()).await?;
     if trigger_type == "auto" && (!auto_restore_allowed(task)
         || countdown_token.is_none()
         || crate::modules::auto_restore_countdown::token("antigravity", &task.id) != countdown_token) {
@@ -1343,23 +1339,23 @@ mod tests {
     fn auto_resume_regression_fresh_quota_rejects_exhaustion_even_after_reset() {
         let mut quota = crate::models::quota::QuotaData::new();
         quota.add_model("model".to_string(), None, 0, "2020-01-01T00:00:00Z".to_string());
-        assert_eq!(validate_fresh_recovery_quota(&quota, false).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
+        assert_eq!(validate_fresh_recovery_quota(&quota, false, None).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
         quota.models[0].percentage = 80;
-        assert!(validate_fresh_recovery_quota(&quota, false).is_ok());
+        assert!(validate_fresh_recovery_quota(&quota, false, None).is_ok());
         quota.is_forbidden = true;
-        assert_eq!(validate_fresh_recovery_quota(&quota, false).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
+        assert_eq!(validate_fresh_recovery_quota(&quota, false, None).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
     }
 
     #[test]
     fn auto_resume_regression_fresh_quota_requires_successful_complete_response() {
         let mut quota = crate::models::quota::QuotaData::new();
-        assert!(validate_fresh_recovery_quota(&quota, false).is_err());
+        assert!(validate_fresh_recovery_quota(&quota, false, None).is_err());
         quota.add_model("model".to_string(), None, 100, String::new());
-        assert!(validate_fresh_recovery_quota(&quota, true).is_err());
+        assert!(validate_fresh_recovery_quota(&quota, true, None).is_err());
         quota.quota_summary_stale = true;
-        assert!(validate_fresh_recovery_quota(&quota, false).is_err());
+        assert!(validate_fresh_recovery_quota(&quota, false, None).is_err());
         quota.quota_summary_stale = false;
-        assert!(validate_fresh_recovery_quota(&quota, false).is_ok());
+        assert!(validate_fresh_recovery_quota(&quota, false, None).is_ok());
     }
 
     #[test]
@@ -1367,7 +1363,33 @@ mod tests {
         let mut quota = crate::models::quota::QuotaData::new();
         quota.add_model("available".to_string(), None, 100, String::new());
         quota.add_model("exhausted".to_string(), None, 0, String::new());
-        assert_eq!(validate_fresh_recovery_quota(&quota, false).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
+        assert_eq!(validate_fresh_recovery_quota(&quota, false, None).unwrap_err(), RECOVERY_QUOTA_EXHAUSTED);
+    }
+
+    #[test]
+    fn auto_resume_regression_recovery_checks_failed_model_and_shared_windows() {
+        let mut quota = QuotaData::new();
+        let future = (Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+        quota.add_model("3p-5h".into(), None, 0, future.clone());
+        quota.add_model("gemini-5h".into(), None, 100, future.clone());
+        let model = Some("gemini-4-carbon-medium");
+        assert!(validate_fresh_recovery_quota(&quota, false, model).is_err());
+        quota.add_model("gemini:weekly".into(), None, 49, future.clone());
+        assert!(validate_fresh_recovery_quota(&quota, false, model).is_ok());
+        assert!(validate_fresh_recovery_quota(&quota, false, None).is_err());
+        assert!(validate_fresh_recovery_quota(&quota, true, model).is_err());
+        let mut task: InterruptedAntigravityTask = serde_json::from_value(serde_json::json!({
+            "thread_id":"parent", "title":"test", "status":"usage_limited", "model":model
+        })).unwrap();
+        apply_quota(&mut task, Some(&quota));
+        assert!(task.can_resume && task.resets_at.is_none());
+        quota.models[2].percentage = 0;
+        apply_quota(&mut task, Some(&quota));
+        assert!(!task.can_resume && task.resets_at.is_some());
+        assert!(validate_fresh_recovery_quota(&quota, false, model).is_err());
+        quota.models[2].percentage = 49;
+        quota.add_model(model.unwrap().into(), None, 0, future);
+        assert!(validate_fresh_recovery_quota(&quota, false, model).is_err());
     }
 
     #[test]

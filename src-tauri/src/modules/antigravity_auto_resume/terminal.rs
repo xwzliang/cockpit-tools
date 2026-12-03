@@ -93,6 +93,7 @@ fn field(mut bytes: &[u8], number: u64) -> Option<&[u8]> {
 
 pub(super) struct Step {
     pub index: i64,
+    pub model: Option<String>,
     pub error: Option<(String, bool, Option<i64>)>,
 }
 
@@ -139,6 +140,7 @@ pub(super) fn latest(root: &Path, cid: &str, at: i64) -> Option<Step> {
         [],
         |row| {
             let index = row.get(0)?;
+            let mut model = None;
             let error = if row.get::<_, i64>(1)? == ERROR_MESSAGE {
                 let payload = row.get_ref(2)?.as_bytes().unwrap_or_default();
                 let message = field(payload, 24)
@@ -148,6 +150,10 @@ pub(super) fn latest(root: &Path, cid: &str, at: i64) -> Option<Step> {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Antigravity reported a terminal error");
                 let details = String::from_utf8_lossy(payload);
+                static MODEL: OnceLock<Regex> = OnceLock::new();
+                let pattern = MODEL
+                    .get_or_init(|| Regex::new(r#""model"\s*:\s*"([A-Za-z0-9._-]+)""#).unwrap());
+                model = pattern.captures(&details).map(|c| c[1].to_owned());
                 let deadline = reset(&details, at);
                 Some((
                     message.chars().take(250).collect(),
@@ -157,7 +163,11 @@ pub(super) fn latest(root: &Path, cid: &str, at: i64) -> Option<Step> {
             } else {
                 None
             };
-            Ok(Step { index, error })
+            Ok(Step {
+                index,
+                model,
+                error,
+            })
         },
     )
     .ok()
@@ -235,7 +245,10 @@ mod tests {
             if matches!(id, "quota" | "busy_quota") {
                 error.extend(string(
                     3,
-                    &format!(r#"{{"quotaResetTimeStamp":"{}"}}"#, deadline.to_rfc3339()),
+                    &format!(
+                        r#"{{"model":"gemini-4-carbon-medium","quotaResetTimeStamp":"{}"}}"#,
+                        deadline.to_rfc3339()
+                    ),
                 ));
             }
             let mut payload = vec![8, 17, 32, 3];
@@ -252,7 +265,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let local = detect_in_home(&home, None, true, now.timestamp(), &HashSet::new());
+        let local = detect_in_home(&home, None, now.timestamp(), &HashSet::new());
         let output = std::process::Command::new("python3")
             .args(["-c", PYTHON_REMOTE_PROBE])
             .env("ANTIGRAVITY_HOME", home.join(".gemini"))
@@ -274,6 +287,7 @@ mod tests {
             assert_eq!(tasks.len(), 5, "{tasks:?}");
             let busy = tasks.iter().find(|t| t.thread_id == "busy_quota").unwrap();
             assert_eq!(busy.status, "usage_limited");
+            assert_eq!(busy.model.as_deref(), Some("gemini-4-carbon-medium"));
             assert_eq!(busy.reported_reset_at, Some(deadline.timestamp()));
             assert!(waiting_for_reset(busy, deadline.timestamp() - 1));
             assert!(!waiting_for_reset(busy, deadline.timestamp()));
@@ -312,7 +326,7 @@ mod tests {
         assert!(!super::recorded(&root, "quota", 349, "Cont"));
         assert!(!super::recorded(&root, "quota", 350, "Continue"));
         assert!(
-            !detect_in_home(&home, None, true, now.timestamp(), &HashSet::new())
+            !detect_in_home(&home, None, now.timestamp(), &HashSet::new())
                 .iter()
                 .any(|t| t.thread_id == "quota")
         );
