@@ -23,7 +23,7 @@ A **universal AI IDE account management tool**, currently supporting **Antigravi
 
 ## Antigravity interruption recovery
 
-With automatic restore enabled, Cockpit checks recent idle conversations locally and on configured SSH hosts. It compares the last transcript entry with the latest saved conversation step. This catches terminal network, quota, and provider errors even when Antigravity omits them from the transcript. A later successful step clears the interruption.
+With automatic restore enabled, Cockpit checks recent idle conversations locally and on configured SSH hosts. It compares the last transcript entry with the latest saved conversation step. This catches terminal network, quota, and provider errors even when Antigravity omits them from the transcript. If a tool or subagent is still running, Cockpit can recover the idle parent when its latest saved step confirms a terminal error. Running workers still block automatic account switching. A later successful step clears the interruption.
 
 When Antigravity reports a quota reset, Cockpit waits until that time before starting its cancellable one-minute countdown. It checks the conversation again and refreshes account quota before sending. Recovery can take longer if quota is still exhausted or the refresh fails.
 

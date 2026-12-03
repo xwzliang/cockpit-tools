@@ -447,7 +447,10 @@ def check_task():
                 # While RUNNING these are retries, and killed means an explicit stop.
                 error_interrupted = (
                     is_interrupted and not killed
-                    and not not_fully_idle and c_status == 'CASCADE_RUN_STATUS_IDLE'
+                    and c_status == 'CASCADE_RUN_STATUS_IDLE'
+                    # The parent can fail while a worker keeps the aggregate busy.
+                    # Only the latest saved error can override that ambiguity.
+                    and (not not_fully_idle or bool(last_step and last_step.get('database_error')))
                 )
                 legacy_quota = (is_quota_limited and not last_step.get('database_error')
                                 and not not_fully_idle and c_status == 'CASCADE_RUN_STATUS_IDLE')
@@ -623,7 +626,7 @@ fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, curre
 
             let Some(updated_at) = last_mod_str.as_deref().and_then(parse_iso_datetime_to_ts) else { continue };
             if updated_at < now_ts - 7 * 86400 || status_opt.as_deref() != Some("CASCADE_RUN_STATUS_IDLE")
-                || not_fully_idle == Some(1) || killed == Some(1) { continue; }
+                || killed == Some(1) { continue; }
 
             let transcript_path = root_dir.join("brain").join(&cid).join(".system_generated/logs/transcript.jsonl");
             let last = std::fs::read_to_string(transcript_path).ok().and_then(|text| {
@@ -635,6 +638,10 @@ fn detect_in_home(home: &std::path::Path, earliest_resets_at: Option<i64>, curre
             let failure = match db_step {
                 Some(step) if index.is_none_or(|i| step.index > i) => step.error,
                 Some(step) if index == Some(step.index) && step.error.is_some() => step.error,
+                // An idle parent can have a terminal error while an earlier tool
+                // or child is running. Only trust the saved terminal step in that
+                // case. Keep the stricter busy check for transcript-only signals.
+                _ if not_fully_idle.unwrap_or_default() != 0 => None,
                 _ => last.and_then(|v| {
                     let err = v["error"].as_str().unwrap_or_default();
                     let content = v["content"].as_str().unwrap_or_default();

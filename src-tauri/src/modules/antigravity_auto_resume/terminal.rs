@@ -182,6 +182,9 @@ mod tests {
         for id in [
             "quota",
             "network",
+            "busy_quota",
+            "busy_network",
+            "busy_transcript",
             "unknown",
             "resolved",
             "running",
@@ -194,25 +197,42 @@ mod tests {
             } else {
                 "CASCADE_RUN_STATUS_IDLE"
             };
+            let busy = id.starts_with("busy_")
+                || matches!(id, "running" | "stopped" | "resolved" | "newer_transcript");
             db.execute(
-                "INSERT INTO conversation_summaries VALUES (?,?,'',?,0,?,?,NULL)",
-                rusqlite::params![id, id, status, id == "stopped", at],
+                "INSERT INTO conversation_summaries VALUES (?,?,'',?,?,?,?,NULL)",
+                rusqlite::params![id, id, status, busy, id == "stopped", at],
             )
             .unwrap();
             let logs = root.join("brain").join(id).join(".system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
             let index = if id == "newer_transcript" { 350 } else { 348 };
             fs::write(logs.join("transcript.jsonl"),serde_json::json!({"step_index":index,"type":"GENERIC","status":"DONE","content":"Individual quota reached"}).to_string()).unwrap();
+            if id == "busy_transcript" {
+                fs::write(
+                    logs.join("transcript.jsonl"),
+                    r#"{"type":"ERROR_MESSAGE","content":"Connection timed out"}"#,
+                )
+                .unwrap();
+                continue;
+            }
             let steps =
                 rusqlite::Connection::open(root.join(format!("conversations/{id}.db"))).unwrap();
-            steps.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)").unwrap();
+            steps.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB,status INTEGER DEFAULT 3)").unwrap();
+            // Antigravity leaves the previous tool in progress (status 2)
+            // when the parent records a terminal error (type 17, status 3).
+            if busy {
+                steps
+                    .execute_batch("INSERT INTO steps VALUES (348,132,NULL,2)")
+                    .unwrap();
+            }
             let message = match id {
-                "quota" => "Individual quota reached. Resets in 25m5s.",
-                "network" => "Connection timed out",
+                "quota" | "busy_quota" => "Individual quota reached. Resets in 25m5s.",
+                "network" | "busy_network" => "Connection timed out",
                 _ => "Unrecognized provider failure",
             };
             let mut error = string(1, message);
-            if id == "quota" {
+            if matches!(id, "quota" | "busy_quota") {
                 error.extend(string(
                     3,
                     &format!(r#"{{"quotaResetTimeStamp":"{}"}}"#, deadline.to_rfc3339()),
@@ -222,13 +242,13 @@ mod tests {
             payload.extend(bytes(24, &bytes(3, &error)));
             steps
                 .execute(
-                    "INSERT INTO steps VALUES (349,?,?)",
+                    "INSERT INTO steps VALUES (349,?,?,3)",
                     rusqlite::params![if id == "quoted" { 132 } else { 17 }, payload],
                 )
                 .unwrap();
             if id == "resolved" {
                 steps
-                    .execute_batch("INSERT INTO steps VALUES (350,132,NULL)")
+                    .execute_batch("INSERT INTO steps VALUES (350,132,NULL,3)")
                     .unwrap();
             }
         }
@@ -251,8 +271,14 @@ mod tests {
         )
         .unwrap();
         for tasks in [local, remote] {
-            assert_eq!(tasks.len(), 3, "{tasks:?}");
-            for id in ["network", "unknown"] {
+            assert_eq!(tasks.len(), 5, "{tasks:?}");
+            let busy = tasks.iter().find(|t| t.thread_id == "busy_quota").unwrap();
+            assert_eq!(busy.status, "usage_limited");
+            assert_eq!(busy.reported_reset_at, Some(deadline.timestamp()));
+            assert!(waiting_for_reset(busy, deadline.timestamp() - 1));
+            assert!(!waiting_for_reset(busy, deadline.timestamp()));
+            assert!(busy.background_agent_id.is_none());
+            for id in ["network", "busy_network", "unknown"] {
                 assert!(tasks
                     .iter()
                     .any(|t| t.thread_id == id && t.status == "blocked"));
@@ -278,7 +304,7 @@ mod tests {
         assert!(!super::recorded(&root, "quota", 349, "Continue"));
         steps
             .execute(
-                "INSERT INTO steps VALUES (350,14,?)",
+                "INSERT INTO steps VALUES (350,14,?,3)",
                 [bytes(19, &string(2, "Continue"))],
             )
             .unwrap();
