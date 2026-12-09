@@ -1805,6 +1805,27 @@ pub fn run_quota_alert_if_needed() -> Result<Option<QuotaAlertPayload>, String> 
     Ok(Some(payload))
 }
 
+// A verification-blocked main task cannot recover on the current account.
+// Its background workers must not hold up switching to a usable account.
+async fn auto_switch_activity_allows(
+    verification_required: bool,
+    probe: impl std::future::Future<Output = Result<bool, String>>,
+) -> Result<bool, String> {
+    if verification_required { return Ok(true); }
+    probe.await.map(|running| !running)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn auto_resume_regression_verification_switch_skips_background_activity_probe() {
+    assert!(auto_switch_activity_allows(true, async {
+        panic!("verification switching must not poll the activity probe")
+    }).await.unwrap());
+    assert!(!auto_switch_activity_allows(false, async { Ok(true) }).await.unwrap());
+    assert!(auto_switch_activity_allows(false, async { Ok(false) }).await.unwrap());
+    assert!(auto_switch_activity_allows(false, async { Err("unavailable".into()) }).await.is_err());
+}
+
 async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
     let verification_required =
         modules::antigravity_auto_resume::detect_current_verification_requirement()?;
@@ -1899,9 +1920,12 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         return Ok(None);
     }
 
-    match modules::antigravity_auto_resume::has_running_tasks_before_switch().await {
-        Ok(false) => {},
-        Ok(true) => {
+    match auto_switch_activity_allows(
+        verification_required,
+        modules::antigravity_auto_resume::has_running_tasks_before_switch(),
+    ).await {
+        Ok(true) => {},
+        Ok(false) => {
             modules::logger::log_info("[AutoSwitch] Antigravity task or background agent is running; defer switching until it stops");
             return Ok(None);
         }

@@ -635,8 +635,15 @@ fn detect_in_home(home: &std::path::Path, quota: Option<&QuotaData>,
                 Some(step) if index == Some(step.index) && step.error.is_some() => step.error,
                 // An idle parent can have a terminal error while an earlier tool
                 // or child is running. Only trust the saved terminal step in that
-                // case. Keep the stricter busy check for transcript-only signals.
-                _ if not_fully_idle.unwrap_or_default() != 0 => None,
+                // case. A terminal verification error also makes switching necessary
+                // when the transcript is available before the conversation database.
+                _ if not_fully_idle.unwrap_or_default() != 0
+                    && !last.as_ref().is_some_and(|step|
+                        (step["type"] == "ERROR_MESSAGE" || step["status"] == "ERROR")
+                        && is_verification_required(&format!("{} {}",
+                            step["error"].as_str().unwrap_or_default(),
+                            step["content"].as_str().unwrap_or_default()))
+                    ) => None,
                 _ => last.and_then(|v| {
                     let err = v["error"].as_str().unwrap_or_default();
                     let content = v["content"].as_str().unwrap_or_default();
@@ -1194,13 +1201,15 @@ fn verification_failure_belongs_to_current(
 /// Persist the requirement so candidates and recovery both exclude this login.
 pub fn detect_current_verification_requirement() -> Result<bool, String> {
     let Some(current) = crate::modules::account::get_current_account()? else { return Ok(false) };
-    if current.disabled && current.disabled_reason.as_deref() == Some("verification_required") {
-        return Ok(true);
-    }
     let now = Utc::now().timestamp();
     if !detect_local_tasks().iter().any(|task|
         verification_failure_belongs_to_current(task, current.last_used, now)
     ) { return Ok(false); }
+    // Recheck the task even after marking the account: the user may have
+    // completed verification and continued it before the next scheduler tick.
+    if current.disabled && current.disabled_reason.as_deref() == Some("verification_required") {
+        return Ok(true);
+    }
     if crate::modules::account::get_current_account_id()?.as_deref() != Some(current.id.as_str()) {
         return Ok(false);
     }
@@ -1499,15 +1508,15 @@ mod tests {
         db.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT,title TEXT,preview TEXT,status TEXT,not_fully_idle INTEGER,killed INTEGER,last_modified_time TEXT,workspace_uris TEXT)").unwrap();
         // Matches macbookair: the failed API step is DONE and killed remains 0.
         let error = "API error (attempt 8): request failed: Post \"https://example.test/stream\": EOF";
-        for case in ["network", "running", "busy", "stopped", "resolved", "stale", "unknown_error", "content_error", "status_error", "empty_error", "verification", "verification_resolved"] {
+        for case in ["network", "running", "busy", "stopped", "resolved", "stale", "unknown_error", "content_error", "status_error", "empty_error", "verification", "verification_resolved", "verification_busy", "verification_running"] {
             let timestamp = (Utc::now() - chrono::Duration::days(if case == "stale" { 20 } else { 0 })).to_rfc3339();
             db.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, ?, ?, NULL)",
                 rusqlite::params![case, case,
-                    if case == "running" { "CASCADE_RUN_STATUS_RUNNING" } else { "CASCADE_RUN_STATUS_IDLE" },
-                    i32::from(case == "busy"), i32::from(case == "stopped"), timestamp]).unwrap();
+                    if case == "running" || case == "verification_running" { "CASCADE_RUN_STATUS_RUNNING" } else { "CASCADE_RUN_STATUS_IDLE" },
+                    i32::from(case == "busy" || case == "verification_busy"), i32::from(case == "stopped"), timestamp]).unwrap();
             let logs = db_home.join("brain").join(case).join(".system_generated/logs");
             std::fs::create_dir_all(&logs).unwrap();
-            let message = match case { "verification" | "verification_resolved" => "Error Verification Required", "unknown_error" => "Unrecognized provider failure", "content_error" | "status_error" | "empty_error" => "", _ => error };
+            let message = match case { "verification" | "verification_resolved" | "verification_busy" | "verification_running" => "Error Verification Required", "unknown_error" => "Unrecognized provider failure", "content_error" | "status_error" | "empty_error" => "", _ => error };
             let mut steps = vec![serde_json::json!({"type": if case == "empty_error" || case == "status_error" { "GENERIC" } else { "ERROR_MESSAGE" },
                 "status": if case == "status_error" { "ERROR" } else { "DONE" },
                 "content": if case == "content_error" { "Unknown failure without an error field" } else { "" },
@@ -1539,6 +1548,8 @@ mod tests {
         std::fs::rename(&db_home, local.join(".gemini/antigravity")).unwrap();
         let local_tasks = detect_in_home(&local, None, Utc::now().timestamp(), &HashSet::new());
         assert!(local_tasks.iter().any(|task| task.thread_id == "verification"));
+        assert!(local_tasks.iter().any(|task| task.thread_id == "verification_busy"));
+        assert!(!local_tasks.iter().any(|task| task.thread_id == "verification_running"));
         assert!(!local_tasks.iter().any(|task| task.thread_id == "verification_resolved"));
         std::fs::remove_dir_all(root).unwrap();
     }

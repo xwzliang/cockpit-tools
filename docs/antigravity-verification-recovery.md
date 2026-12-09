@@ -7,8 +7,10 @@ state is cleared through the existing verification workflow.
 
 The periodic scheduler checks this failure independently of quota exhaustion
 and the quota-based auto-switch toggle. Switching still respects account
-selection/exclusion rules and waits for the existing activity check to confirm
-that tasks are idle. If no eligible replacement exists, the account remains
+selection/exclusion rules. An interrupted main task's verification error
+bypasses the activity check, so running subagents or background tasks do not
+delay switching. Other switch conditions retain the normal activity check.
+Switching can restart Antigravity and interrupt those workers. If no eligible replacement exists, the account remains
 flagged and the notification stays visible.
 
 Only unresolved terminal errors newer than the current account's last-use
