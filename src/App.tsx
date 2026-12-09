@@ -24,6 +24,7 @@ import { CodexSwitchProgressModal } from './components/CodexSwitchProgressModal'
 import { CodexInstanceLaunchProgressModal } from './components/CodexInstanceLaunchProgressModal';
 import { CodexPelicanHost } from './components/codex/pelican/CodexPelicanHost';
 import { AnnouncementHost } from './components/AnnouncementCenter';
+import { AntigravityVerificationBanner } from './components/AntigravityVerificationBanner';
 import { TopCenterPromoBanner } from './components/TopCenterPromoBanner';
 import type { QuickSettingsType } from './components/QuickSettingsPopover';
 import { isMainWindowNavigablePage, type Page } from './types/navigation';
@@ -4040,6 +4041,7 @@ function MainApp() {
       </Suspense>
 
       <div className="main-wrapper">
+        <AntigravityVerificationBanner />
         {page !== 'dashboard' && topRightAdVisible && visibleTopCenterPromoAds.length > 0 ? (
           <div className="app-global-promo-layer" aria-hidden={false}>
             <TopCenterPromoBanner ads={visibleTopCenterPromoAds} reserveWhenEmpty={false} />

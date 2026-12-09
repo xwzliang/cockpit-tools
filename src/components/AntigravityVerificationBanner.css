@@ -1,0 +1,31 @@
+.antigravity-verification-banners {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  flex-shrink: 0;
+}
+.antigravity-verification-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  color: #713f12;
+  background: #fef3c7;
+  border-bottom: 1px solid #d97706;
+  font-size: 13px;
+}
+.antigravity-verification-banner > svg { flex-shrink: 0; }
+.antigravity-verification-banner > span { flex: 1; overflow-wrap: anywhere; }
+.antigravity-verification-banner > button {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.antigravity-verification-banner > button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

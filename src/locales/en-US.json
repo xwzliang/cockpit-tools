@@ -2296,6 +2296,10 @@
     "other_group": "Other Models"
   },
   "antigravity": {
+    "verificationBanner": {
+      "message": "Antigravity account {{account}} needs verification.",
+      "dismiss": "Dismiss"
+    },
     "autoResume": {
       "enableTitle": "Auto-Resume Interrupted Tasks",
       "enableDesc": "Automatically resume Antigravity tasks in the background once quota is restored.",

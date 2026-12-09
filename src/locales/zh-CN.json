@@ -2334,6 +2334,10 @@
     "other_group": "其他模型"
   },
   "antigravity": {
+    "verificationBanner": {
+      "message": "Antigravity 账号 {{account}} 需要验证。",
+      "dismiss": "忽略"
+    },
     "autoResume": {
       "enableTitle": "受限中断任务自动恢复",
       "enableDesc": "当 Antigravity 任务因达到配额限制中断时，后台在配额恢复后自动恢复执行。",

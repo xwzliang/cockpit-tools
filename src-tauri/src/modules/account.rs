@@ -1806,8 +1806,10 @@ pub fn run_quota_alert_if_needed() -> Result<Option<QuotaAlertPayload>, String> 
 }
 
 async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
+    let verification_required =
+        modules::antigravity_auto_resume::detect_current_verification_requirement()?;
     let cfg = crate::modules::config::get_user_config();
-    if !cfg.auto_switch_enabled {
+    if !cfg.auto_switch_enabled && !verification_required {
         return Ok(None);
     }
 
@@ -2789,6 +2791,13 @@ fn auto_resume_regression_pool_candidates_without_legacy_pro_models() {
     account.quota = Some(quota);
     let groups = default_auto_switch_groups();
     assert!(can_be_auto_switch_candidate(&account, "other", 5, &groups, false, 5));
+    account.disabled = true;
+    account.disabled_reason = Some("verification_required".into());
+    let trigger = evaluate_auto_switch_trigger(&account, 5, "any_group", &groups, false, 5).unwrap();
+    assert_eq!(trigger.rule, AUTO_SWITCH_RULE_CURRENT_DISABLED);
+    assert!(!can_be_auto_switch_candidate(&account, "other", 5, &groups, false, 5));
+    account.disabled = false;
+    account.disabled_reason = None;
     account.quota.as_mut().unwrap().models[0].percentage = 0;
     assert!(!can_be_auto_switch_candidate(&account, "other", 0, &groups, false, 5));
     assert!(evaluate_auto_switch_trigger(&account, 5, "any_group", &groups, false, 5).is_some());

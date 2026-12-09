@@ -1060,6 +1060,9 @@ fn validate_fresh_recovery_quota(
 async fn confirm_current_recovery_quota(model: Option<&str>) -> Result<(), String> {
     let mut account = crate::modules::account::get_current_account()?
         .ok_or_else(|| "No current Antigravity account; recovery deferred".to_string())?;
+    if account.disabled {
+        return Err("Antigravity account is disabled; switch accounts before recovery".into());
+    }
     let quota = crate::modules::account::fetch_quota_with_fresh_token(&mut account, true)
         .await
         .map_err(|error| format!("Antigravity quota refresh failed; recovery deferred: {error}"))?;
@@ -1173,7 +1176,54 @@ pub async fn resume_task(
     res
 }
 
+fn is_verification_required(message: &str) -> bool {
+    message.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty()).collect::<Vec<_>>().windows(2)
+        .any(|words| words == ["verification", "required"])
+}
+
+fn verification_failure_belongs_to_current(
+    task: &InterruptedAntigravityTask, last_used: i64, now: i64,
+) -> bool {
+    // Historical errors must not disable the replacement account. SSH accounts
+    // can have independent policies and cannot be attributed to the local login.
+    task.source == "local" && task.updated_at > last_used && task.updated_at <= now
+        && task.error_message.as_deref().is_some_and(is_verification_required)
+}
+
+/// Persist the requirement so candidates and recovery both exclude this login.
+pub fn detect_current_verification_requirement() -> Result<bool, String> {
+    let Some(current) = crate::modules::account::get_current_account()? else { return Ok(false) };
+    if current.disabled && current.disabled_reason.as_deref() == Some("verification_required") {
+        return Ok(true);
+    }
+    let now = Utc::now().timestamp();
+    if !detect_local_tasks().iter().any(|task|
+        verification_failure_belongs_to_current(task, current.last_used, now)
+    ) { return Ok(false); }
+    if crate::modules::account::get_current_account_id()?.as_deref() != Some(current.id.as_str()) {
+        return Ok(false);
+    }
+    let mut account = crate::modules::account::load_account(&current.id)?;
+    account.disabled = true;
+    account.disabled_reason = Some("verification_required".into());
+    account.disabled_at = Some(now);
+    crate::modules::account::save_account(&account)?;
+    crate::modules::websocket::broadcast_data_changed("verification_required");
+    Ok(true)
+}
+
 pub async fn check_and_auto_resume(app: &AppHandle) {
+    match detect_current_verification_requirement() {
+        Ok(true) => {
+            if let Err(error) = crate::modules::account::run_auto_switch_if_needed().await {
+                logger::log_warn(&format!("[AntigravityAutoResume] Verification account switch failed: {error}"));
+            }
+            return;
+        }
+        Err(error) => logger::log_warn(&format!("[AntigravityAutoResume] Verification detection failed: {error}")),
+        Ok(false) => {},
+    }
     if resume_available_interrupted_tasks(app).await {
         // Only the periodic scheduler may initiate switching. Keeping this out
         // of the shared restore loop breaks the switch -> spawned restore ->
@@ -1311,6 +1361,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verification_error_is_attributed_only_to_current_local_login() {
+        let mut task: InterruptedAntigravityTask = serde_json::from_value(serde_json::json!({
+            "source": "local", "thread_id": "test", "title": "test", "status": "blocked",
+            "updated_at": 110, "error_message": "Error Verification Required"
+        })).unwrap();
+        assert!(verification_failure_belongs_to_current(&task, 100, 120));
+        assert!(!verification_failure_belongs_to_current(&task, 110, 120));
+        assert!(!verification_failure_belongs_to_current(&task, 115, 120));
+        assert!(!verification_failure_belongs_to_current(&task, 100, 109));
+        task.source = "ssh".into();
+        assert!(!verification_failure_belongs_to_current(&task, 100, 120));
+        assert!(is_verification_required("VERIFICATION_REQUIRED"));
+        assert!(is_verification_required("Error: Verification Required."));
+        assert!(!is_verification_required("verification succeeded"));
+        assert!(!is_verification_required("Individual quota reached"));
+    }
+
+    #[test]
     fn auto_resume_regression_switch_waits_for_running_workers() {
         let root = std::env::temp_dir().join(format!("cockpit-ag-running-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("antigravity")).unwrap();
@@ -1431,7 +1499,7 @@ mod tests {
         db.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT,title TEXT,preview TEXT,status TEXT,not_fully_idle INTEGER,killed INTEGER,last_modified_time TEXT,workspace_uris TEXT)").unwrap();
         // Matches macbookair: the failed API step is DONE and killed remains 0.
         let error = "API error (attempt 8): request failed: Post \"https://example.test/stream\": EOF";
-        for case in ["network", "running", "busy", "stopped", "resolved", "stale", "unknown_error", "content_error", "status_error", "empty_error"] {
+        for case in ["network", "running", "busy", "stopped", "resolved", "stale", "unknown_error", "content_error", "status_error", "empty_error", "verification", "verification_resolved"] {
             let timestamp = (Utc::now() - chrono::Duration::days(if case == "stale" { 20 } else { 0 })).to_rfc3339();
             db.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, ?, ?, NULL)",
                 rusqlite::params![case, case,
@@ -1439,12 +1507,12 @@ mod tests {
                     i32::from(case == "busy"), i32::from(case == "stopped"), timestamp]).unwrap();
             let logs = db_home.join("brain").join(case).join(".system_generated/logs");
             std::fs::create_dir_all(&logs).unwrap();
-            let message = match case { "unknown_error" => "Unrecognized provider failure", "content_error" | "status_error" | "empty_error" => "", _ => error };
+            let message = match case { "verification" | "verification_resolved" => "Error Verification Required", "unknown_error" => "Unrecognized provider failure", "content_error" | "status_error" | "empty_error" => "", _ => error };
             let mut steps = vec![serde_json::json!({"type": if case == "empty_error" || case == "status_error" { "GENERIC" } else { "ERROR_MESSAGE" },
                 "status": if case == "status_error" { "ERROR" } else { "DONE" },
                 "content": if case == "content_error" { "Unknown failure without an error field" } else { "" },
                 "error":message, "created_at":timestamp}).to_string()];
-            if case == "resolved" {
+            if case == "resolved" || case == "verification_resolved" {
                 steps.push(serde_json::json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"Finished"}).to_string());
             }
             std::fs::write(logs.join("transcript.jsonl"), steps.join("\n")).unwrap();
@@ -1455,7 +1523,7 @@ mod tests {
         let text = String::from_utf8_lossy(&output.stdout);
         let json = text.split("__ANTIGRAVITY_PROBE_JSON_START__").nth(1).unwrap().split("__ANTIGRAVITY_PROBE_JSON_END__").next().unwrap();
         let tasks: Vec<InterruptedAntigravityTask> = serde_json::from_str(json.trim()).unwrap();
-        assert_eq!(tasks.len(), 4, "{tasks:?}");
+        assert_eq!(tasks.len(), 5, "{tasks:?}");
         for id in ["network", "unknown_error", "content_error", "status_error"] {
             let task = tasks.iter().find(|task| task.thread_id == id).unwrap();
             assert_eq!(task.status, "blocked");
@@ -1463,7 +1531,15 @@ mod tests {
                 assert_eq!(task.error_message.as_deref(), Some(error));
             }
         }
+        assert!(tasks.iter().any(|task| task.thread_id == "verification"));
+        assert!(!tasks.iter().any(|task| task.thread_id == "verification_resolved"));
         drop(db);
+        let local = root.join("local");
+        std::fs::create_dir_all(local.join(".gemini")).unwrap();
+        std::fs::rename(&db_home, local.join(".gemini/antigravity")).unwrap();
+        let local_tasks = detect_in_home(&local, None, Utc::now().timestamp(), &HashSet::new());
+        assert!(local_tasks.iter().any(|task| task.thread_id == "verification"));
+        assert!(!local_tasks.iter().any(|task| task.thread_id == "verification_resolved"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
