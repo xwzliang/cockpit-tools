@@ -87,7 +87,7 @@ import { ZcodeIcon } from '../components/icons/ZcodeIcon';
 import { WorkbuddyIcon } from '../components/icons/WorkbuddyIcon';
 import { isAccountPlatform, PlatformId, PLATFORM_PAGE_MAP } from '../types/platform';
 import { getPlatformLabel, renderPlatformIcon } from '../utils/platformMeta';
-import { setAntigravityRuntimeTargetFromPlatform } from '../utils/antigravityRuntimeTarget';
+import { resolveAntigravityNavigationTarget, setAntigravityRuntimeTargetFromPlatform } from '../utils/antigravityRuntimeTarget';
 import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
 import { useAntigravityRemotePools } from '../hooks/useAntigravityRemotePools';
 import {
@@ -2921,10 +2921,9 @@ export function DashboardPage({
         continue;
       }
       const defaultPlatformId = resolveEntryDefaultPlatformId(entryId, platformGroups);
-      const preferredPlatformId =
-        defaultPlatformId && entryPlatformIds.includes(defaultPlatformId)
-          ? defaultPlatformId
-          : entryPlatformIds[0];
+      const preferredPlatformId = resolveAntigravityNavigationTarget(
+        entryPlatformIds, defaultPlatformId, antigravityRuntimeTarget,
+      );
       // Account cards need a real account platform; service-only platforms are skipped.
       const platformId =
         preferredPlatformId && isAccountPlatform(preferredPlatformId)
@@ -2941,7 +2940,7 @@ export function DashboardPage({
       result.push(normalizedPlatformId);
     }
     return result;
-  }, [platformGroups, remoteHiddenPlatformSet, visibleDashboardEntryOrder]);
+  }, [antigravityRuntimeTarget, platformGroups, remoteHiddenPlatformSet, visibleDashboardEntryOrder]);
   const isSinglePlatformMode = visibleDashboardCardIds.length === 1;
   const cardRows = useMemo(() => {
     const rows: PlatformId[][] = [];
@@ -3483,10 +3482,9 @@ export function DashboardPage({
             return null;
           }
           const defaultPlatformId = resolveEntryDefaultPlatformId(entryId, platformGroups);
-          const platformId =
-            defaultPlatformId && entryPlatformIds.includes(defaultPlatformId)
-              ? defaultPlatformId
-              : entryPlatformIds[0];
+          const platformId = resolveAntigravityNavigationTarget(
+            entryPlatformIds, defaultPlatformId, antigravityRuntimeTarget,
+          );
           if (!platformId) {
             return null;
           }

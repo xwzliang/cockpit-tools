@@ -1,4 +1,4 @@
-import { PlatformId } from '../types/platform';
+import type { PlatformId } from '../types/platform';
 
 export type AntigravityRuntimeTarget = Extract<PlatformId, 'antigravity' | 'antigravity_ide'>;
 
@@ -14,17 +14,40 @@ export function normalizeAntigravityRuntimeTarget(value: unknown): AntigravityRu
   return isAntigravityRuntimeTarget(value) ? value : DEFAULT_ANTIGRAVITY_RUNTIME_TARGET;
 }
 
-export function getAntigravityRuntimeTarget(): AntigravityRuntimeTarget {
-  if (typeof window === 'undefined') {
-    return DEFAULT_ANTIGRAVITY_RUNTIME_TARGET;
-  }
+export function getSavedAntigravityRuntimeTarget(): AntigravityRuntimeTarget | null {
+  if (typeof window === 'undefined') return null;
   try {
-    return normalizeAntigravityRuntimeTarget(
-      window.localStorage.getItem(ANTIGRAVITY_RUNTIME_TARGET_STORAGE_KEY),
-    );
+    const value = window.localStorage.getItem(ANTIGRAVITY_RUNTIME_TARGET_STORAGE_KEY);
+    return isAntigravityRuntimeTarget(value) ? value : null;
   } catch {
-    return DEFAULT_ANTIGRAVITY_RUNTIME_TARGET;
+    return null;
   }
+}
+
+export function getAntigravityRuntimeTarget(): AntigravityRuntimeTarget {
+  return getSavedAntigravityRuntimeTarget() ?? DEFAULT_ANTIGRAVITY_RUNTIME_TARGET;
+}
+
+// Only discover a default when no valid selection has been saved. Recheck after
+// detection so even selecting the initial default explicitly wins the race.
+export async function initializeAntigravityRuntimeTarget(
+  detect: (target: AntigravityRuntimeTarget) => Promise<AntigravityRuntimeTarget>,
+): Promise<void> {
+  if (getSavedAntigravityRuntimeTarget() !== null) return;
+  const preferred = await detect(getAntigravityRuntimeTarget());
+  if (getSavedAntigravityRuntimeTarget() !== null) return;
+  setAntigravityRuntimeTarget(preferred);
+}
+
+export function resolveAntigravityNavigationTarget(
+  platformIds: readonly PlatformId[],
+  defaultPlatformId: PlatformId | null,
+  selected: AntigravityRuntimeTarget,
+): PlatformId | undefined {
+  const fallback = defaultPlatformId && platformIds.includes(defaultPlatformId)
+    ? defaultPlatformId : platformIds[0];
+  return isAntigravityRuntimeTarget(fallback) && platformIds.includes(selected)
+    ? selected : fallback;
 }
 
 export function setAntigravityRuntimeTarget(target: AntigravityRuntimeTarget): void {

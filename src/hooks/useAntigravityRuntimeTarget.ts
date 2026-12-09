@@ -5,7 +5,7 @@ import {
   AntigravityRuntimeTarget,
   getAntigravityRuntimeTarget,
   normalizeAntigravityRuntimeTarget,
-  setAntigravityRuntimeTarget,
+  initializeAntigravityRuntimeTarget,
 } from '../utils/antigravityRuntimeTarget';
 import { resolvePreferredAntigravityRuntimeTarget } from '../services/antigravityRuntimeService';
 
@@ -42,17 +42,7 @@ export function useAntigravityRuntimeTarget(): AntigravityRuntimeTarget {
     }
     antigravityRuntimeTargetAutoResolveStarted = true;
 
-    const initialTarget = getAntigravityRuntimeTarget();
-    void resolvePreferredAntigravityRuntimeTarget(initialTarget)
-      .then((preferredTarget) => {
-        if (preferredTarget === initialTarget) {
-          return;
-        }
-        if (getAntigravityRuntimeTarget() !== initialTarget) {
-          return;
-        }
-        setAntigravityRuntimeTarget(preferredTarget);
-      })
+    void initializeAntigravityRuntimeTarget(resolvePreferredAntigravityRuntimeTarget)
       .catch((error) => {
         console.warn('[AntigravityRuntime] failed to resolve preferred target:', error);
       });
