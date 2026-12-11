@@ -43,3 +43,18 @@ pub fn antigravity_delete_interrupted_task(task_id: String) -> Result<(), String
     crate::modules::antigravity_auto_resume::delete_interrupted_task(&task_id)
 }
 
+
+#[tauri::command]
+pub fn antigravity_get_switch_countdown() -> Result<crate::modules::antigravity_switch_countdown::SwitchState, String> {
+    crate::modules::antigravity_switch_countdown::status()
+}
+
+#[tauri::command]
+pub fn antigravity_cancel_pending_switch(id: String) -> Result<crate::modules::antigravity_switch_countdown::SwitchState, String> {
+    crate::modules::antigravity_switch_countdown::cancel(&id)
+}
+
+#[tauri::command]
+pub fn antigravity_resume_auto_switch(account_id: String) -> Result<crate::modules::antigravity_switch_countdown::SwitchState, String> {
+    crate::modules::antigravity_switch_countdown::resume(&account_id)
+}

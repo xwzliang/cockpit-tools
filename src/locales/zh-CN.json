@@ -2405,6 +2405,14 @@
       "modalPolicyHint": "选择每台远程主机跟随本机账号或独立轮换。排除账号可将其保留给其他机器。",
       "syncSwitch": "SSH 自动同步 / 远程轮换",
       "syncSwitchDesc": "配置远程主机跟随本机切号，或在允许的 Antigravity 账号中独立轮换。"
+    },
+    "switchCountdown": {
+      "pending": "将在 {{seconds}} 秒后从 {{account}} 切换到 {{target}}。{{reason}}取消切换可继续使用当前账号。",
+      "verification": "当前账号需要验证。",
+      "automatic": "已触发自动切换账号。",
+      "paused": "已暂停 {{account}} 的自动切换。你可以完成验证并继续使用此账号，准备好后再恢复自动切换。",
+      "cancel": "取消切换",
+      "resume": "恢复自动切换"
     }
   },
   "codexQueue": {

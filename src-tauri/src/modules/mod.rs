@@ -4,6 +4,7 @@ pub mod account_index_repair;
 pub mod announcement;
 pub mod apikey_fun_links;
 pub mod antigravity_auto_resume;
+pub mod antigravity_switch_countdown;
 pub mod antigravity_credential;
 pub mod antigravity_legacy_instance;
 pub mod antigravity_paths;

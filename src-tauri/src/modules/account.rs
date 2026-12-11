@@ -905,6 +905,9 @@ pub fn set_current_account_id(account_id: &str) -> Result<(), String> {
     // 同时写入 current_account.json 供扩展读取
     if let Ok(account) = load_account(account_id) {
         let _ = save_current_account_file(&account.email);
+        if let Err(error) = modules::antigravity_switch_countdown::account_selected(&account) {
+            modules::logger::log_warn(&format!("[AutoSwitch] Could not update the account switch pause: {error}"));
+        }
     }
 
     Ok(())
@@ -1826,7 +1829,7 @@ async fn auto_resume_regression_verification_switch_skips_background_activity_pr
     assert!(auto_switch_activity_allows(false, async { Err("unavailable".into()) }).await.is_err());
 }
 
-async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
+async fn run_auto_switch_if_needed_inner(execute: bool) -> Result<Option<Account>, String> {
     let verification_required =
         modules::antigravity_auto_resume::detect_current_verification_requirement()?;
     let cfg = crate::modules::config::get_user_config();
@@ -1893,6 +1896,7 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         return Ok(None);
     };
 
+    let current_for_countdown = current.clone();
     let mut candidates: Vec<Account> = accounts
         .into_iter()
         .filter(|a| monitored_account_ids.contains(&a.id))
@@ -1940,6 +1944,23 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
     candidates.sort_by(compare_auto_switch_candidates);
 
     let target = &candidates[0];
+    let countdown_reason = if verification_required {
+        "verification_required"
+    } else {
+        &trigger_context.rule
+    };
+    if !modules::antigravity_switch_countdown::authorize(
+        &current_for_countdown, target, countdown_reason, execute,
+    )? {
+        return Ok(None);
+    }
+    // Recheck identity immediately before touching credentials; a manual switch
+    // during the countdown must never be overwritten by the scheduled switch.
+    if get_current_account()?.is_none_or(|a| {
+        a.id != current_for_countdown.id || a.last_used != current_for_countdown.last_used
+    }) {
+        return Ok(None);
+    }
     modules::logger::log_info(&format!(
         "[AutoSwitch] 触发自动切号: current_id={}, target_id={}, threshold={}%, credits_enabled={}, credits_threshold={}, current_credits={:?}, scope={}, rule={}",
         current_id,
@@ -1994,7 +2015,18 @@ pub async fn run_auto_switch_if_needed() -> Result<Option<Account>, String> {
         return Ok(None);
     }
 
-    let result = run_auto_switch_if_needed_inner().await;
+    let result = async {
+        modules::antigravity_switch_countdown::clear_pending()?;
+        let result = run_auto_switch_if_needed_inner(false).await?;
+        if modules::antigravity_switch_countdown::wait_for_countdown().await? {
+            // Refresh eligibility, settings, task activity and the current login
+            // after the grace period. Cancellation is checked when claiming it.
+            return run_auto_switch_if_needed_inner(true).await;
+        }
+        Ok(result)
+    }
+    .await;
+    let _ = modules::antigravity_switch_countdown::clear_pending();
     if let Err(error) = modules::ssh_server::run_remote_antigravity_auto_switch().await {
         modules::logger::log_warn(&format!("[Antigravity SSH] Remote quota check failed: {error}"));
     }

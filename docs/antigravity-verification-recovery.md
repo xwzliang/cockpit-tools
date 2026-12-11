@@ -25,3 +25,20 @@ show a new banner.
 
 Local regression coverage includes attribution after an account switch,
 remaining quota, successful continuation, and persistent dismissal keys.
+
+Before a local automatic account switch (including verification, disabled-account,
+quota and credits triggers), Cockpit shows a 30-second countdown at the top of
+all pages. **Cancel switch** keeps the current Antigravity login and pauses local
+automatic switching for that login. Repeated verification errors and quota checks
+cannot override this choice. The pause survives Cockpit restarts. It does not
+clear the account's verification flag or dismiss the separate verification notice.
+You can verify and continue in Antigravity while switching is paused.
+
+Choose **Resume automatic switching** in the pause banner to allow future checks
+again; a new countdown precedes a switch. Manually switching accounts also clears
+the pause. Manual switches and independent remote-server policies are unchanged.
+The backend owns the deadline and cancellation, and rechecks the selected login,
+candidate eligibility, settings and activity before switching. The grace period
+still applies when a verification error interrupts the main task while background
+workers are running. Closing a page does not bypass the grace period; restarting
+Cockpit starts a fresh countdown rather than restoring an expired deadline.

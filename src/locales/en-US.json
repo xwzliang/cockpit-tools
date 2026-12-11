@@ -2367,6 +2367,14 @@
       "modalPolicyHint": "Choose whether each remote host follows the local account or rotates independently. Exclude accounts to reserve them for another machine.",
       "syncSwitch": "Automatic SSH sync / remote rotation",
       "syncSwitchDesc": "Configure a remote host to follow local switches or rotate independently within its allowed Antigravity accounts."
+    },
+    "switchCountdown": {
+      "pending": "Switching from {{account}} to {{target}} in {{seconds}}s. {{reason}} Cancel to keep using this account.",
+      "verification": "The current account needs verification.",
+      "automatic": "An automatic switch was triggered.",
+      "paused": "Automatic switching is paused for {{account}}. You can finish verification and continue using it. Resume automatic switching when ready.",
+      "cancel": "Cancel switch",
+      "resume": "Resume automatic switching"
     }
   },
   "codexQueue": {
