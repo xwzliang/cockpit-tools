@@ -146,18 +146,22 @@ available_build_space_kib() {
 }
 
 ensure_build_space() {
-  local minimum_kib=$((10 * 1024 * 1024))
+  # A clean Apple Silicon release build used about 3.4 GiB at peak,
+  # including the Go cache. Leave roughly 1 GiB of headroom for bundling
+  # and differences in local caches.
+  local minimum_mib=4608
+  local minimum_kib=$((minimum_mib * 1024))
   local available_kib=""
   available_kib="$(available_build_space_kib)" || exit 1
-  log "Available build space: $((available_kib / 1024)) MiB (minimum: 10 GiB)"
+  log "Available build space: $((available_kib / 1024)) MiB (minimum: $minimum_mib MiB)"
 
   if (( available_kib < minimum_kib )); then
-    log "Less than 10 GiB available; removing Cargo debug, incremental, and release artifacts"
+    log "Less than $minimum_mib MiB available; removing Cargo debug, incremental, and release artifacts"
     # Clean generated output only. Installed applications and source files remain intact.
     cargo clean --target-dir "$REPO_ROOT/target"
     available_kib="$(available_build_space_kib)" || exit 1
     log "Available space after cleanup: $((available_kib / 1024)) MiB"
-    (( available_kib >= minimum_kib )) || die "Less than 10 GiB remains after cleanup. Free additional disk space before building."
+    (( available_kib >= minimum_kib )) || die "Less than $minimum_mib MiB remains after cleanup. Free additional disk space before building."
   fi
 }
 
