@@ -40,13 +40,11 @@ import { ACTIVE_GROUP_ID_FIELD, buildCodexAccountNoteForm, buildExportFileName, 
 import {
   armCodexAutoReset,
   disarmCodexAutoReset,
-  executeCodexAutoResetIfEligible,
   getCodexEarliestResetCreditExpiresAt,
-  isCodexAutoResetArmed,
-  readArmedAccountIds,
-  shouldTriggerCodexAutoReset,
+  getCodexAutoResetThreshold,
   subscribeCodexAutoReset,
   subscribeCodexAutoResetExecuted,
+  type CodexAutoResetThreshold,
 } from "../utils/codexAutoReset";
 
 /** 封装 useCodexAccountsPageController 的 useCodexAccountsBaseController 业务域状态与动作。 */
@@ -175,13 +173,12 @@ export function useCodexAccountsBaseController() {
       scrollKey: resetCreditConfirmErrorScrollKey,
       set: setResetCreditConfirmError,
     } = useModalErrorState();
-    const [autoResetConfirmAccount, setAutoResetConfirmAccount] =
-      useState<CodexAccount | null>(null);
-    const [
-      autoResetConfirmEarliestExpiresAt,
-      setAutoResetConfirmEarliestExpiresAt,
-    ] = useState<number | null>(null);
-    const [autoResetRev, setAutoResetRev] = useState(0);
+    const [autoResetConfirm, setAutoResetConfirm] = useState<{
+      account: CodexAccount;
+      threshold: CodexAutoResetThreshold;
+      earliestExpiresAt: number | null;
+    } | null>(null);
+    const [, setAutoResetRev] = useState(0);
 
     useEffect(() => {
       return subscribeCodexAutoReset(() => {
@@ -2270,97 +2267,77 @@ export function useCodexAccountsBaseController() {
     ]);
 
     const openAutoResetConfirmModal = useCallback(
-      (account: CodexAccount) => {
-        setAutoResetConfirmAccount(account);
-        const earliest = getCodexEarliestResetCreditExpiresAt(account);
-        setAutoResetConfirmEarliestExpiresAt(earliest);
+      (account: CodexAccount, threshold: CodexAutoResetThreshold) => {
+        const confirmation = {
+          account,
+          threshold,
+          earliestExpiresAt: getCodexEarliestResetCreditExpiresAt(account),
+        };
+        setAutoResetConfirm(confirmation);
 
         void codexService
           .getCodexResetCredits(account.id)
           .then((snapshot) => {
-            const fromSnapshot =
+            const earliestExpiresAt =
               snapshot.next_expires_at ??
               snapshot.credits
                 .filter(isAvailableResetCredit)
-                .map((c) => c.expires_at)
+                .map((credit) => credit.expires_at)
                 .filter(
-                  (v): v is number =>
-                    typeof v === "number" && Number.isFinite(v),
+                  (value): value is number =>
+                    typeof value === "number" && Number.isFinite(value),
                 )
-                .sort((a, b) => a - b)[0];
-            if (fromSnapshot) {
-              setAutoResetConfirmEarliestExpiresAt(fromSnapshot);
-            }
+                .sort((a, b) => a - b)[0] ??
+              null;
+            setAutoResetConfirm((current) =>
+              current === confirmation ? { ...current, earliestExpiresAt } : current,
+            );
           })
           .catch(() => {});
       },
-      [isAvailableResetCredit],
+      [],
     );
 
     const closeAutoResetConfirmModal = useCallback(() => {
-      setAutoResetConfirmAccount(null);
-      setAutoResetConfirmEarliestExpiresAt(null);
+      setAutoResetConfirm(null);
     }, []);
 
-    const handleConfirmArmAutoReset = useCallback(async () => {
-      const account = autoResetConfirmAccount;
-      if (!account) return;
-
-      armCodexAutoReset(account.id);
+    const handleConfirmArmAutoReset = useCallback(() => {
+      if (!autoResetConfirm) return;
+      const { account, threshold } = autoResetConfirm;
       closeAutoResetConfirmModal();
+      const quota = threshold === 0 ? "0%" : "≤ 1%";
       setMessage({
-        text: t("codex.quota.autoResetArmedToast", "已开启周额度 ≤ 1% 自动重置"),
+        text: t("codex.quota.autoResetArmedToast", {
+          quota,
+          defaultValue: "已开启周额度 {{quota}} 自动重置",
+        }),
       });
-
-      const latestAccount =
-        store.accounts.find((a) => a.id === account.id) || account;
-
-      if (shouldTriggerCodexAutoReset(latestAccount)) {
-        await executeCodexAutoResetIfEligible([latestAccount], {
-          consumeCredit: codexService.consumeCodexResetCredit,
-          refreshQuota: store.refreshQuota,
-        });
-      }
-    }, [
-      autoResetConfirmAccount,
-      closeAutoResetConfirmModal,
-      setMessage,
-      store.accounts,
-      store.refreshQuota,
-      t,
-    ]);
+      armCodexAutoReset(account.id, threshold);
+    }, [autoResetConfirm, closeAutoResetConfirmModal, setMessage, t]);
 
     const handleToggleAutoReset = useCallback(
-      (account: CodexAccount) => {
-        if (isCodexAutoResetArmed(account.id)) {
+      (account: CodexAccount, threshold: CodexAutoResetThreshold) => {
+        if (getCodexAutoResetThreshold(account.id) === threshold) {
           disarmCodexAutoReset(account.id);
           setMessage({
             text: t("codex.quota.autoResetDisarmedToast", "已关闭周额度自动重置"),
           });
         } else {
-          openAutoResetConfirmModal(account);
+          openAutoResetConfirmModal(account, threshold);
         }
       },
       [openAutoResetConfirmModal, setMessage, t],
     );
 
     useEffect(() => {
-      const armedIds = readArmedAccountIds();
-      if (armedIds.size === 0) return;
-
-      void executeCodexAutoResetIfEligible(store.accounts, {
-        consumeCredit: codexService.consumeCodexResetCredit,
-        refreshQuota: store.refreshQuota,
-      });
-    }, [store.accounts, autoResetRev, store.refreshQuota]);
-
-    useEffect(() => {
-      return subscribeCodexAutoResetExecuted(({ accountName, success, error }) => {
+      return subscribeCodexAutoResetExecuted(({ accountName, threshold, success, error }) => {
         if (success) {
           setMessage({
             text: t("codex.quota.autoResetExecutedToast", {
               name: accountName,
-              defaultValue: `已自动为账号 ${accountName} 使用 1 次重置额度（周配额 ≤ 1%），自动重置已关闭。`,
+              quota: threshold === 0 ? "0%" : "≤ 1%",
+              defaultValue: "已自动为账号 {{name}} 使用 1 次重置额度（周配额 {{quota}}），自动重置已关闭。",
             }),
           });
         } else if (error) {
@@ -2814,13 +2791,10 @@ export function useCodexAccountsBaseController() {
     accountNotePasswordVisible,
     accountNoteSecretVisible,
     accounts,
-    autoResetConfirmAccount,
-    autoResetConfirmEarliestExpiresAt,
-    autoResetRev,
+    autoResetConfirm,
     closeAutoResetConfirmModal,
     handleConfirmArmAutoReset,
     handleToggleAutoReset,
-    openAutoResetConfirmModal,
     activeAccountNoteDisplayName,
     activeAccountNoteEmail,
     activeAccountNoteForm,

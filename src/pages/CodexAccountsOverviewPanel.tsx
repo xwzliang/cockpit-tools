@@ -52,8 +52,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
     activeAccountNoteOtpToken,
     activeAccountNoteSaving,
     activeAccountUsesPersonalAccessToken,
-    autoResetConfirmAccount,
-    autoResetConfirmEarliestExpiresAt,
+    autoResetConfirm,
     closeAutoResetConfirmModal,
     handleConfirmArmAutoReset,
     activeGroup,
@@ -2644,7 +2643,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
             </div>
           )}
 
-          {autoResetConfirmAccount && (
+          {autoResetConfirm && (
             <div className="modal-overlay codex-reset-credit-confirm-overlay">
               <div
                 className="modal codex-reset-credit-confirm-modal codex-auto-reset-confirm-modal"
@@ -2675,16 +2674,24 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     )}
                   </h2>
                   <p>
-                    {t(
-                      "codex.quota.autoResetConfirmDesc",
-                      "当该账号周使用额度剩余 ≤ 1% 时，系统将自动使用 1 次最近到期的重置额度。",
-                    )}
+                    {t("codex.quota.autoResetConfirmDesc", {
+                      quota: autoResetConfirm.threshold === 0 ? "0%" : "≤ 1%",
+                      defaultValue: "当该账号周使用额度剩余 {{quota}} 时，系统将自动使用 1 次最近到期的重置额度。",
+                    })}
                   </p>
+                  {autoResetConfirm.threshold === 0 && (
+                    <p>
+                      {t(
+                        "codex.quota.autoResetZeroResumeNotice",
+                        "开启「受限中断任务自动恢复」后，配额恢复时 Cockpit Tools 会自动恢复符合条件的中断任务。",
+                      )}
+                    </p>
+                  )}
                   <div className="codex-reset-credit-confirm-account">
                     <span>{t("common.shared.columns.email", "账号")}</span>
                     <strong>
                       {maskAccountText(
-                        resolvePresentation(autoResetConfirmAccount)
+                        resolvePresentation(autoResetConfirm.account)
                           .displayName,
                       )}
                     </strong>
@@ -2698,9 +2705,9 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                       )}
                       ：
                       <strong>
-                        {autoResetConfirmEarliestExpiresAt
+                        {autoResetConfirm.earliestExpiresAt
                           ? formatResetCreditTime(
-                              autoResetConfirmEarliestExpiresAt,
+                              autoResetConfirm.earliestExpiresAt,
                             )
                           : t(
                               "codex.quota.autoResetCreditTimeUnknown",

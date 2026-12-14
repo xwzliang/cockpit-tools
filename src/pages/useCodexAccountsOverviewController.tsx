@@ -4,7 +4,7 @@ import * as codexService from "../services/codexService";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
 import { type CodexAccountGroup } from "../services/codexAccountGroupService";
 import { hasCodexAccountStructure, hasCodexAccountName, getCodexQuotaWindows, isCodexApiKeyAccount, isCodexAgentIdentityAccount, isCodexNewApiAccount, isCodexTeamLikePlan } from "../types/codex";
-import { isCodexAutoResetArmed } from "../utils/codexAutoReset";
+import { getCodexAutoResetThreshold } from "../utils/codexAutoReset";
 import { summarizeCodexQuotaErrorMessage } from "../utils/codexQuotaError";
 import { buildCodexAccountPresentation } from "../presentation/platformAccountPresentation";
 import { buildCodexAccountWindowStatQueries, formatCodexWindowStatsText, type CodexWindowStats } from "../utils/codexWindowStats";
@@ -1719,7 +1719,9 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
   
       const creditDetails = getResetCreditDetails(account);
       const availableCount = getResetCreditsAvailable(account);
-      if (availableCount == null && creditDetails.length === 0) return null;
+      const armedThreshold = getCodexAutoResetThreshold(account.id);
+      if (availableCount == null && creditDetails.length === 0 && armedThreshold === undefined)
+        return null;
   
       const displayCount =
         availableCount ?? creditDetails.filter(isAvailableResetCredit).length;
@@ -1730,8 +1732,6 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           ? buildResetCreditsTitle(account, displayCount)
           : t("codex.quota.resetCreditDetailsTitle", "重置次数明细");
   
-      const isArmed = isCodexAutoResetArmed(account.id);
-      const canToggleAutoReset = (displayCount > 0 || isArmed) && !isDisabled;
 
       return (
         <div className="codex-reset-credit-row inline">
@@ -1751,24 +1751,34 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             )}
             {t("codex.quota.resetCredits", { count: displayCount })}
           </button>
-          {(displayCount > 0 || isArmed) && (
-            <label
-              className={`codex-auto-reset-checkbox ${isArmed ? "is-armed" : ""}`}
-              title={t(
-                "codex.quota.autoResetCheckboxTitle",
-                "周额度剩余 ≤ 1% 时自动消耗 1 次重置额度（单次有效）",
-              )}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <input
-                type="checkbox"
-                checked={isArmed}
-                disabled={!canToggleAutoReset}
-                onChange={() => handleToggleAutoReset(account)}
-              />
-              <span>{t("codex.quota.autoResetCheckbox", "≤1%自动重置")}</span>
-            </label>
-          )}
+          {([1, 0] as const).map((threshold) => {
+            const isArmed = armedThreshold === threshold;
+            if (displayCount <= 0 && !isArmed) return null;
+            const quota = threshold === 0 ? "0%" : "≤ 1%";
+            return (
+              <label
+                key={threshold}
+                className={`codex-auto-reset-checkbox ${isArmed ? "is-armed" : ""}`}
+                title={t("codex.quota.autoResetCheckboxTitle", {
+                  quota,
+                  defaultValue: "周额度剩余 {{quota}} 时自动消耗 1 次重置额度（单次有效）",
+                })}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <input
+                  type="checkbox"
+                  checked={isArmed}
+                  disabled={isDisabled}
+                  onChange={() => handleToggleAutoReset(account, threshold)}
+                />
+                <span>
+                  {threshold === 0
+                    ? t("codex.quota.autoResetZeroCheckbox", "0%自动重置")
+                    : t("codex.quota.autoResetCheckbox", "≤1%自动重置")}
+                </span>
+              </label>
+            );
+          })}
         </div>
       );
     };

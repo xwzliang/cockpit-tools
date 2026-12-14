@@ -4,6 +4,7 @@ import {
   armCodexAutoReset,
   CODEX_AUTO_RESET_STORAGE_KEY,
   disarmCodexAutoReset,
+  getCodexAutoResetThreshold,
   getCodexAvailableResetCreditsCount,
   getCodexEarliestResetCreditExpiresAt,
   getCodexWeeklyQuotaPercentage,
@@ -13,7 +14,7 @@ import {
   shouldTriggerCodexExpiringAutoReset,
   executeCodexAutoResetIfEligible,
 } from '../src/utils/codexAutoReset.ts';
-import { CodexAccount } from '../src/types/codex.ts';
+import type { CodexAccount, CodexQuota } from '../src/types/codex.ts';
 
 // Mock localStorage for test environment
 class MockLocalStorage {
@@ -30,6 +31,23 @@ class MockLocalStorage {
   clear(): void {
     this.store.clear();
   }
+}
+
+function accountWithQuota(quota: Partial<CodexQuota>): CodexAccount {
+  return {
+    id: 'account',
+    auth_mode: 'oauth',
+    quota: {
+      hourly_percentage: 25,
+      hourly_window_present: true,
+      hourly_window_minutes: 300,
+      weekly_percentage: 0,
+      weekly_window_present: true,
+      weekly_window_minutes: 10_080,
+      reset_credits_available: 1,
+      ...quota,
+    },
+  } as CodexAccount;
 }
 
 describe('codexAutoReset helpers', () => {
@@ -326,5 +344,65 @@ describe('codexAutoReset helpers', () => {
     });
     assert.deepEqual(secondPass, []);
     assert.equal(consumeCalls, 1);
+  });
+
+  it('keeps legacy ≤1% settings and replaces the selected threshold per account', async () => {
+    globalThis.localStorage.setItem(CODEX_AUTO_RESET_STORAGE_KEY, JSON.stringify(['legacy', 'account']));
+    const account = accountWithQuota({ weekly_percentage: 1 });
+    const consumeCredit = async () => {};
+    const refreshQuota = async () => {};
+
+    assert.equal(getCodexAutoResetThreshold('account'), 1);
+    armCodexAutoReset('account', 0);
+    assert.equal(getCodexAutoResetThreshold('account'), 0);
+    assert.equal(getCodexAutoResetThreshold('legacy'), 1);
+    assert.deepEqual(await executeCodexAutoResetIfEligible([account], { consumeCredit, refreshQuota }), []);
+
+    armCodexAutoReset('account', 1);
+    assert.deepEqual(await executeCodexAutoResetIfEligible([account], { consumeCredit, refreshQuota }), ['account']);
+  });
+
+  it('waits for an actual 0% weekly window and spends only one credit even with overlapping checks', async () => {
+    armCodexAutoReset('account', 0);
+    const calls: string[] = [];
+    const options = {
+      consumeCredit: async () => { calls.push('consume'); },
+      refreshQuota: async () => { calls.push('refresh'); },
+    };
+
+    for (const quota of [
+      { weekly_percentage: 0.4 },
+      { weekly_percentage: undefined },
+      { weekly_window_present: false, hourly_percentage: 0 },
+      { weekly_reset_time: 1 },
+      { reset_credits_available: 0 },
+    ]) {
+      assert.deepEqual(await executeCodexAutoResetIfEligible([accountWithQuota(quota)], options), []);
+      assert.equal(getCodexAutoResetThreshold('account'), 0);
+    }
+    assert.deepEqual(calls, []);
+
+    const exhausted = accountWithQuota({});
+    assert.deepEqual(await Promise.all([
+      executeCodexAutoResetIfEligible([exhausted], options),
+      executeCodexAutoResetIfEligible([exhausted], options),
+    ]), [['account'], []]);
+    assert.deepEqual(calls, ['consume', 'refresh']);
+    assert.equal(getCodexAutoResetThreshold('account'), undefined);
+  });
+
+  it('recognizes a weekly quota reported as the only window', async () => {
+    armCodexAutoReset('account', 0);
+    const account = accountWithQuota({
+      hourly_percentage: 0,
+      hourly_window_minutes: 10_080,
+      weekly_percentage: 100,
+      weekly_window_present: false,
+    });
+    const executed = await executeCodexAutoResetIfEligible([account], {
+      consumeCredit: async () => {},
+      refreshQuota: async () => {},
+    });
+    assert.deepEqual(executed, ['account']);
   });
 });

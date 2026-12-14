@@ -91,7 +91,6 @@ import {
 import { prepareCodexLocalAccessForRestart } from './services/codexLocalAccessService';
 import {
   executeCodexAutoResetIfEligible,
-  readArmedAccountIds,
   subscribeCodexAutoReset,
 } from './utils/codexAutoReset';
 import { applyReducedMotion } from './utils/reducedMotion';
@@ -1059,24 +1058,20 @@ function MainApp() {
     initWakeupNotificationListener();
   }, []);
 
-  // Codex 账号周配额 ≤ 1% 自动重置后台监听
+  // Codex weekly quota auto-reset
   useEffect(() => {
     const checkEligible = () => {
-      const armedIds = readArmedAccountIds();
-      if (armedIds.size === 0) return;
       const accounts = useCodexAccountStore.getState().accounts;
       void executeCodexAutoResetIfEligible(accounts, {
         refreshQuota: (id) => useCodexAccountStore.getState().refreshQuota(id),
       });
     };
 
-    const unsubStore = useCodexAccountStore.subscribe(() => {
-      checkEligible();
+    const unsubStore = useCodexAccountStore.subscribe((state, previous) => {
+      if (state.accounts !== previous.accounts) checkEligible();
     });
 
-    const unsubAutoReset = subscribeCodexAutoReset(() => {
-      checkEligible();
-    });
+    const unsubAutoReset = subscribeCodexAutoReset(checkEligible);
 
     return () => {
       unsubStore();

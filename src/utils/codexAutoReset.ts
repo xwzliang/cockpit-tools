@@ -2,6 +2,7 @@ import {
   CodexAccount,
   CodexResetCredit,
   getCodexQuotaWindows,
+  type CodexQuotaWindow,
   isCodexAgentIdentityAccount,
   isCodexApiKeyAccount,
   isCodexPendingOAuthAccount,
@@ -19,7 +20,10 @@ const STORAGE_PROFILE_SUFFIX =
 export const CODEX_AUTO_RESET_STORAGE_KEY = `agtools.codex.auto_reset_armed_accounts${STORAGE_PROFILE_SUFFIX}`;
 export const CODEX_AUTO_RESET_EVENT_NAME = 'codex:auto-reset-armed-changed';
 
-let inMemoryArmedSet: Set<string> | null = null;
+export type CodexAutoResetThreshold = 0 | 1;
+
+type ArmedAccounts = Map<string, CodexAutoResetThreshold>;
+let inMemoryArmedAccounts: ArmedAccounts = new Map();
 
 function getLocalStorage(): Storage | null {
   if (typeof window !== 'undefined' && window.localStorage) {
@@ -31,36 +35,40 @@ function getLocalStorage(): Storage | null {
   return null;
 }
 
-export function readArmedAccountIds(): Set<string> {
+function readArmedAccounts(): ArmedAccounts {
   const storage = getLocalStorage();
-  if (!storage) {
-    return inMemoryArmedSet ?? new Set();
-  }
+  if (!storage) return new Map(inMemoryArmedAccounts);
 
+  const accounts: ArmedAccounts = new Map();
   try {
     const raw = storage.getItem(CODEX_AUTO_RESET_STORAGE_KEY);
-    if (!raw) {
-      return new Set();
-    }
-    const parsed = JSON.parse(raw);
+    if (!raw) return accounts;
+    const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
+      // The original format stored account IDs armed at ≤ 1%.
+      for (const id of parsed) {
+        if (typeof id === 'string' && id.length > 0) accounts.set(id, 1);
+      }
+    } else if (parsed && typeof parsed === 'object') {
+      for (const [id, threshold] of Object.entries(parsed)) {
+        if (id && (threshold === 0 || threshold === 1)) accounts.set(id, threshold);
+      }
     }
-  } catch (e) {
-    console.warn('[codexAutoReset] Failed to parse armed account ids from localStorage:', e);
+  } catch (error) {
+    console.warn('[codexAutoReset] Failed to parse armed accounts from localStorage:', error);
   }
-  return new Set();
+  return accounts;
 }
 
-function persistArmedAccountIds(armedSet: Set<string>): void {
-  inMemoryArmedSet = new Set(armedSet);
+function persistArmedAccounts(accounts: ArmedAccounts): void {
+  inMemoryArmedAccounts = new Map(accounts);
   const storage = getLocalStorage();
   if (!storage) return;
 
   try {
-    storage.setItem(CODEX_AUTO_RESET_STORAGE_KEY, JSON.stringify(Array.from(armedSet)));
-  } catch (e) {
-    console.warn('[codexAutoReset] Failed to persist armed account ids to localStorage:', e);
+    storage.setItem(CODEX_AUTO_RESET_STORAGE_KEY, JSON.stringify(Object.fromEntries(accounts)));
+  } catch (error) {
+    console.warn('[codexAutoReset] Failed to persist armed accounts to localStorage:', error);
   }
 }
 
@@ -78,30 +86,32 @@ function notifyArmedStateChanged(accountId: string, armed: boolean): void {
   }
 }
 
-export function isCodexAutoResetArmed(accountId: string): boolean {
-  if (!accountId) return false;
-  const set = readArmedAccountIds();
-  return set.has(accountId);
+export function getCodexAutoResetThreshold(accountId: string): CodexAutoResetThreshold | undefined {
+  return readArmedAccounts().get(accountId);
 }
 
-export function armCodexAutoReset(accountId: string): void {
+export function readArmedAccountIds(): Set<string> {
+  return new Set(readArmedAccounts().keys());
+}
+
+export function isCodexAutoResetArmed(accountId: string): boolean {
+  return getCodexAutoResetThreshold(accountId) !== undefined;
+}
+
+export function armCodexAutoReset(accountId: string, threshold: CodexAutoResetThreshold = 1): void {
   if (!accountId) return;
-  const set = readArmedAccountIds();
-  if (!set.has(accountId)) {
-    set.add(accountId);
-    persistArmedAccountIds(set);
-    notifyArmedStateChanged(accountId, true);
-  }
+  const accounts = readArmedAccounts();
+  if (accounts.get(accountId) === threshold) return;
+  accounts.set(accountId, threshold);
+  persistArmedAccounts(accounts);
+  notifyArmedStateChanged(accountId, true);
 }
 
 export function disarmCodexAutoReset(accountId: string): void {
-  if (!accountId) return;
-  const set = readArmedAccountIds();
-  if (set.has(accountId)) {
-    set.delete(accountId);
-    persistArmedAccountIds(set);
-    notifyArmedStateChanged(accountId, false);
-  }
+  const accounts = readArmedAccounts();
+  if (!accounts.delete(accountId)) return;
+  persistArmedAccounts(accounts);
+  notifyArmedStateChanged(accountId, false);
 }
 
 export function isAvailableResetCredit(credit: CodexResetCredit): boolean {
@@ -159,102 +169,51 @@ export function getCodexAvailableResetCreditsCount(
   return credits.filter(isAvailableResetCredit).length;
 }
 
-/**
- * Resolves the effective weekly remaining quota percentage for an account.
- * Accounts can have:
- * 1. Dual windows: secondary is weekly (label "Weekly", ~7 days).
- * 2. Single weekly window (e.g. Pro 5X accounts where primary window has 10080 minutes / label "Weekly").
- * Returns the effective clamped/rounded percentage (0..100) matching what is shown in UI, or null if no weekly window exists.
- */
-export function getCodexWeeklyQuotaPercentage(account: CodexAccount): number | null {
-  const quota = account?.quota;
-  if (!quota) return null;
-
-  const windows = getCodexQuotaWindows(quota);
-  if (windows.length > 0) {
-    // 1. Look for secondary window (in standard dual-window quota, secondary is weekly)
-    const secondaryWin = windows.find((w) => w.id === 'secondary');
-    if (
-      secondaryWin &&
-      typeof secondaryWin.percentage === 'number' &&
-      Number.isFinite(secondaryWin.percentage)
-    ) {
-      return secondaryWin.percentage;
-    }
-
-    // 2. Look for window whose label is "Weekly" or ends with "Week" or windowMinutes >= 6 days (8640 mins)
-    const weeklyWin = windows.find(
-      (w) =>
-        w.label === 'Weekly' ||
-        w.label.endsWith('Week') ||
-        (typeof w.windowMinutes === 'number' && w.windowMinutes >= 6 * 24 * 60),
+function getCodexWeeklyQuotaWindow(account: CodexAccount): CodexQuotaWindow | undefined {
+  const windows = getCodexQuotaWindows(account.quota);
+  // A single weekly window can be reported as primary.
+  return windows.find((window) => window.id === 'secondary') ??
+    windows.find((window) =>
+      window.label === 'Weekly' ||
+      window.label.endsWith('Week') ||
+      (window.windowMinutes ?? 0) >= 6 * 24 * 60,
     );
-    if (
-      weeklyWin &&
-      typeof weeklyWin.percentage === 'number' &&
-      Number.isFinite(weeklyWin.percentage)
-    ) {
-      return weeklyWin.percentage;
-    }
-  }
-
-  // 3. Fallback direct check on quota fields
-  if (
-    quota.weekly_window_present === true &&
-    typeof quota.weekly_percentage === 'number' &&
-    Number.isFinite(quota.weekly_percentage)
-  ) {
-    return Math.round(quota.weekly_percentage);
-  }
-
-  if (
-    typeof quota.hourly_window_minutes === 'number' &&
-    quota.hourly_window_minutes >= 6 * 24 * 60 &&
-    typeof quota.hourly_percentage === 'number' &&
-    Number.isFinite(quota.hourly_percentage)
-  ) {
-    return Math.round(quota.hourly_percentage);
-  }
-
-  return null;
 }
 
-/**
- * Checks whether an account meets the trigger condition for auto-reset:
- * 1. Account is armed.
- * 2. Not an API key account or agent identity account.
- * 3. Has at least 1 available reset credit.
- * 4. Weekly window exists and effective weekly percentage is finite and <= 1 (meaning <= 1% remaining).
- */
+export function getCodexWeeklyQuotaPercentage(account: CodexAccount): number | null {
+  return getCodexWeeklyQuotaWindow(account)?.percentage ?? null;
+}
+
 export function shouldTriggerCodexAutoReset(
   account: CodexAccount,
-  armedSet?: Set<string>,
+  threshold = getCodexAutoResetThreshold(account.id),
 ): boolean {
-  if (!account?.id) return false;
   if (
+    threshold === undefined ||
     isCodexApiKeyAccount(account) ||
     isCodexAgentIdentityAccount(account) ||
-    isCodexPendingOAuthAccount(account)
+    isCodexPendingOAuthAccount(account) ||
+    getCodexAvailableResetCreditsCount(account) <= 0
   ) {
     return false;
   }
 
-  const armed = armedSet ? armedSet.has(account.id) : isCodexAutoResetArmed(account.id);
-  if (!armed) {
-    return false;
+  if (threshold === 1) {
+    const percentage = getCodexWeeklyQuotaPercentage(account);
+    return percentage != null && percentage <= threshold;
   }
 
-  const availableCount = getCodexAvailableResetCreditsCount(account);
-  if (availableCount <= 0) {
+  const quota = account.quota;
+  const weeklyWindow = getCodexWeeklyQuotaWindow(account);
+  if (!quota || !weeklyWindow || account.quota_error) return false;
+  // Refresh must observe the new window once the reported reset time passes.
+  if (weeklyWindow.resetTime != null && weeklyWindow.resetTime <= Date.now() / 1000) {
     return false;
   }
-
-  const weeklyPercentage = getCodexWeeklyQuotaPercentage(account);
-  if (weeklyPercentage == null) {
-    return false;
-  }
-
-  return weeklyPercentage <= 1;
+  // Display percentages are rounded and use 0 for missing values.
+  return weeklyWindow.id === 'secondary'
+    ? quota.weekly_percentage === 0
+    : quota.hourly_window_present !== false && quota.hourly_percentage === 0;
 }
 
 /**
@@ -302,19 +261,22 @@ export function subscribeCodexAutoReset(listener: () => void): () => void {
   };
 }
 
+interface CodexAutoResetExecutedDetail {
+  accountId: string;
+  accountName: string;
+  threshold: CodexAutoResetThreshold;
+  success: boolean;
+  error?: string;
+}
+
 export function subscribeCodexAutoResetExecuted(
-  listener: (detail: { accountId: string; accountName: string; success: boolean; error?: string }) => void,
+  listener: (detail: CodexAutoResetExecutedDetail) => void,
 ): () => void {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
     return () => {};
   }
   const handler = (event: Event) => {
-    const customEvent = event as CustomEvent<{
-      accountId: string;
-      accountName: string;
-      success: boolean;
-      error?: string;
-    }>;
+    const customEvent = event as CustomEvent<CodexAutoResetExecutedDetail>;
     if (customEvent.detail) {
       listener(customEvent.detail);
     }
@@ -338,14 +300,18 @@ export async function executeCodexAutoResetIfEligible(
   accounts: CodexAccount[],
   options: CodexAutoResetExecutionOptions = {},
 ): Promise<string[]> {
-  const armedSet = readArmedAccountIds();
-  if (armedSet.size === 0) return [];
+  const armedAccounts = readArmedAccounts();
+  if (armedAccounts.size === 0) return [];
 
-  const candidates = accounts.filter((acc) => shouldTriggerCodexAutoReset(acc, armedSet));
   const executedIds: string[] = [];
-
-  for (const account of candidates) {
-    if (activeAutoResetInFlight.has(account.id)) {
+  for (const account of accounts) {
+    const threshold = armedAccounts.get(account.id);
+    if (
+      threshold === undefined ||
+      activeAutoResetInFlight.has(account.id) ||
+      getCodexAutoResetThreshold(account.id) !== threshold ||
+      !shouldTriggerCodexAutoReset(account, threshold)
+    ) {
       continue;
     }
     activeAutoResetInFlight.add(account.id);
@@ -371,6 +337,7 @@ export async function executeCodexAutoResetIfEligible(
             detail: {
               accountId: account.id,
               accountName,
+              threshold,
               success: true,
             },
           }),
@@ -398,6 +365,7 @@ export async function executeCodexAutoResetIfEligible(
             detail: {
               accountId: account.id,
               accountName,
+              threshold,
               success: false,
               error: errorMessage,
             },
