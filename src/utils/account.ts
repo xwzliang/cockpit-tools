@@ -70,6 +70,22 @@ export function isGcpTosAccount(account?: Account | null): boolean {
   return account.token?.is_gcp_tos === true;
 }
 
+const AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode';
+const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+
+/**
+ * 判定账号已记录的 OAuth scopes 是否明确缺少 `aicode` 权限。
+ * 仅在 `granted_scopes` 非空且不含 `flexible-api` 时返回 `true`，
+ * 避免对尚未回填 scope 的旧账号产生误报。
+ */
+export function lacksAicodeScope(account?: Account | null): boolean {
+  const raw = account?.token?.granted_scopes?.trim();
+  if (!raw) return false;
+  const scopes = raw.split(/\s+/).map((item) => item.toLowerCase());
+  if (scopes.includes(FLEXIBLE_API_SCOPE)) return false;
+  return !scopes.includes(AICODE_SCOPE);
+}
+
 /** 取账号的 GCP / Enterprise 项目 ID（quota 优先，回退 token）。 */
 export function getAccountProjectId(account?: Account | null): string | undefined {
   if (!account) return undefined;

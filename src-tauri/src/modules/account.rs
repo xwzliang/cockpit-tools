@@ -2152,7 +2152,7 @@ pub async fn fetch_quota_with_fresh_token(
     if let Ok(latest) = load_account(&account.id) {
         account.token = latest.token;
     }
-    let token = match oauth::ensure_fresh_token(&account.token).await {
+    let mut token = match oauth::ensure_fresh_token(&account.token).await {
         Ok(t) => t,
         Err(e) => {
             if e.contains("invalid_grant") {
@@ -2170,6 +2170,12 @@ pub async fn fetch_quota_with_fresh_token(
             return Err(AppError::OAuth(e));
         }
     };
+
+    if token.granted_scopes.is_none() {
+        if let Some(scopes) = oauth::fetch_granted_scopes(&token.access_token).await {
+            token.granted_scopes = Some(scopes);
+        }
+    }
 
     if token != account.token {
         account.token = token.clone();
@@ -2664,6 +2670,16 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, 
         token_changed = true;
     }
 
+    // 为旧账号回填实际授予的 OAuth scopes，避免切号后被 Antigravity 因缺少 aicode 自动登出。
+    if account.token.granted_scopes.is_none() {
+        if let Some(scopes) =
+            modules::oauth::fetch_granted_scopes(&account.token.access_token).await
+        {
+            account.token.granted_scopes = Some(scopes);
+            token_changed = true;
+        }
+    }
+
     // 全链路确保 is_gcp_tos 与 project_id 已被探测和沉淀
     let needs_probe = account.token.is_gcp_tos.is_none()
         || (account.token.is_gcp_tos == Some(true) && account.token.project_id.is_none());
@@ -2690,6 +2706,14 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, 
 
     if token_changed {
         save_account(&account)?;
+    }
+
+    if account.token.lacks_aicode_scope() {
+        modules::logger::log_warn(&format!(
+            "[Account] 拒绝切换：账号 {} 缺少 https://www.googleapis.com/auth/aicode 授权 scope，请重新授权",
+            account.email
+        ));
+        return Err("ANTIGRAVITY_INSUFFICIENT_SCOPE".to_string());
     }
     Ok(account)
 }

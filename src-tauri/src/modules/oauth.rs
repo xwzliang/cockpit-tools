@@ -3,9 +3,31 @@ use serde::{Deserialize, Serialize};
 const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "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";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_OAUTH_CLIENT_KEY: &str = "antigravity_enterprise";
+pub const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+pub const FLEXIBLE_API_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
+
+pub fn scope_has_flexible_api(scope: Option<&str>) -> bool {
+    scope.is_some_and(|raw| {
+        raw.split_whitespace()
+            .any(|item| item.eq_ignore_ascii_case(FLEXIBLE_API_SCOPE))
+    })
+}
+
+pub fn scope_lacks_aicode(scope: Option<&str>) -> bool {
+    if scope_has_flexible_api(scope) {
+        return false;
+    }
+    let Some(scope) = scope.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    !scope
+        .split_whitespace()
+        .any(|item| item.eq_ignore_ascii_case(AICODE_SCOPE))
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TokenResponse {
@@ -17,6 +39,8 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
 }
@@ -82,7 +106,7 @@ pub fn get_auth_url(redirect_uri: &str, state: Option<&str>) -> String {
         "https://www.googleapis.com/auth/userinfo.profile",
         "https://www.googleapis.com/auth/cclog",
         "https://www.googleapis.com/auth/experimentsandconfigs",
-        "https://www.googleapis.com/auth/aicode",
+        AICODE_SCOPE,
     ]
     .join(" ");
 
@@ -219,6 +243,51 @@ pub async fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
     }
 }
 
+/// 查询当前 access_token 实际授予的 OAuth scopes（使用 POST body 避免 token 出现在 URL 中）。
+/// 网络或解析失败时返回 `None`，避免误拦截正常切号。
+pub async fn fetch_granted_scopes(access_token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct TokenInfoResponse {
+        #[serde(default)]
+        scope: Option<String>,
+    }
+
+    let trimmed = access_token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let client = crate::utils::http::create_client(8);
+    let response = match client
+        .post(TOKENINFO_URL)
+        .form(&[("access_token", trimmed)])
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            crate::modules::logger::log_warn(&format!(
+                "[OAuth] tokeninfo 查询失败，跳过 scope 回填: {}",
+                err
+            ));
+            return None;
+        }
+    };
+
+    if !response.status().is_success() {
+        crate::modules::logger::log_warn(&format!(
+            "[OAuth] tokeninfo 返回非成功状态: {}",
+            response.status()
+        ));
+        return None;
+    }
+
+    let info = response.json::<TokenInfoResponse>().await.ok()?;
+    info.scope
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// 检查并在需要时刷新 Token
 pub async fn ensure_fresh_token(
     current_token: &crate::models::TokenData,
@@ -257,7 +326,33 @@ pub(crate) async fn ensure_fresh_token_with_lead(
     .with_oauth_metadata(
         response.oauth_client_key,
         response.id_token.or_else(|| current_token.id_token.clone()),
+    )
+    .with_granted_scopes(
+        response
+            .scope
+            .or_else(|| current_token.granted_scopes.clone()),
     );
     token.is_gcp_tos = current_token.is_gcp_tos;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_lacks_aicode_matches_expected_rules() {
+        assert!(!scope_lacks_aicode(None));
+        assert!(!scope_lacks_aicode(Some("")));
+        assert!(!scope_lacks_aicode(Some("   ")));
+        assert!(!scope_lacks_aicode(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"
+        )));
+        assert!(!scope_lacks_aicode(Some(
+            "openid https://www.googleapis.com/auth/flexible-api"
+        )));
+        assert!(scope_lacks_aicode(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
+        )));
+    }
 }

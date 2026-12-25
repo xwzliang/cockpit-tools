@@ -1693,6 +1693,7 @@
       "refreshFailed": "Refresh failed",
       "normal": "Normal",
       "forbidden": "403",
+      "missingAicodeScope": "Reauthorize required",
       "forbidden_tooltip": "API returned 403 Forbidden, account has no access to Gemini Code Assist",
       "forbidden_msg": "Account forbidden, skipped auto refresh"
     },
@@ -2058,6 +2059,7 @@
     "clearSelection": "Clear selection",
     "switched": "Switched to {{email}}",
     "switchFailed": "Switch failed: {{error}}",
+    "antigravityInsufficientScope": "This account is missing the required https://www.googleapis.com/auth/aicode scope. Click Reauthorize on the account card before switching.",
     "antigravityLegacyUnsupported": "Antigravity 2.0.0 and later is not supported here. Choose an Antigravity version below 2.0.0, or use Antigravity IDE.",
     "importSuccess": "Successfully imported {{count}} accounts",
     "importLocalSuccess": "Successfully imported account: {{email}}",

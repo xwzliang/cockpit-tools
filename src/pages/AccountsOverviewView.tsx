@@ -639,7 +639,11 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <h2>{t('modals.addAccount.title')}</h2>
+              <h2>
+                {pendingOAuthAccount && !pendingOAuthAccount.pending_oauth
+                  ? t('common.reauthorize', 'Reauthorize')
+                  : t('modals.addAccount.title')}
+              </h2>
               <button className="close-btn" onClick={closeAddModal}>
                 <X size={20} />
               </button>

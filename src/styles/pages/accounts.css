@@ -225,6 +225,18 @@
   color: var(--danger);
 }
 
+.card-action-btn.is-warning,
+.accounts-page .action-btn.is-warning {
+  color: var(--warning, #d97706);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.card-action-btn.is-warning:hover:not(:disabled),
+.accounts-page .action-btn.is-warning:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--warning, #b45309);
+}
+
 .accounts-page .card-action-btn.active,
 .accounts-page .action-btn.active {
   color: var(--primary);

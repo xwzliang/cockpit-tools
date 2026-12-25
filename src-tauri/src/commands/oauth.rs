@@ -92,7 +92,8 @@ pub async fn start_oauth_login(
         None,
         user_info.id.clone(),
     )
-    .with_oauth_metadata(token_res.oauth_client_key, token_res.id_token);
+    .with_oauth_metadata(token_res.oauth_client_key, token_res.id_token)
+    .with_granted_scopes(token_res.scope);
 
     let mut account = modules::upsert_account(
         user_info.email.clone(),
@@ -180,7 +181,8 @@ pub async fn complete_oauth_login(
         None,
         user_info.id.clone(),
     )
-    .with_oauth_metadata(token_res.oauth_client_key, token_res.id_token);
+    .with_oauth_metadata(token_res.oauth_client_key, token_res.id_token)
+    .with_granted_scopes(token_res.scope);
 
     let mut account = modules::upsert_account(
         user_info.email.clone(),

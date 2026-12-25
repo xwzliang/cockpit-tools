@@ -1693,6 +1693,7 @@
       "refreshFailed": "刷新失败",
       "normal": "正常",
       "forbidden": "403",
+      "missingAicodeScope": "需重新授权",
       "forbidden_tooltip": "API 返回 403 Forbidden，账号无权使用 Gemini Code Assist",
       "forbidden_msg": "账号无权限，已跳过自动刷新"
     },
@@ -2058,6 +2059,7 @@
     "clearSelection": "取消选择",
     "switched": "已切换至 {{email}}",
     "switchFailed": "切换失败：{{error}}",
+    "antigravityInsufficientScope": "该账号缺少必需的 https://www.googleapis.com/auth/aicode 授权范围，请先点击账号卡片上的“重新授权”按钮。",
     "antigravityLegacyUnsupported": "暂不支持 Antigravity 2.0.0 及以上版本，请选择小于Antigravity 2.0.0版本或者使用Antigravity IDE",
     "importSuccess": "成功导入 {{count}} 个账号",
     "importLocalSuccess": "成功导入账号: {{email}}",

@@ -21,6 +21,7 @@ import {
   LogOut,
   Pencil,
   FileText,
+  KeyRound,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAccountStore } from '../stores/useAccountStore'
@@ -29,6 +30,7 @@ import { Account } from '../types/account'
 import { Page } from '../types/navigation'
 import {
   getAntigravityTierBadge,
+  lacksAicodeScope,
 } from '../utils/account'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
@@ -210,7 +212,16 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
     switchRemotePoolAccount,
   } = useAntigravityRemotePools()
 
-  const formatSwitchError = useCallback((error: unknown) => String(error), [])
+  const formatSwitchError = useCallback((error: unknown) => {
+    const raw = String(error).replace(/^Error:\s*/, '')
+    if (raw === 'ANTIGRAVITY_INSUFFICIENT_SCOPE') {
+      return t(
+        'messages.antigravityInsufficientScope',
+        'This account is missing the required https://www.googleapis.com/auth/aicode scope. Click Reauthorize on the account card before switching.',
+      )
+    }
+    return String(error)
+  }, [t])
 
   // ─── 验证状态标记 ────────────────────────────────────────────────────
   // 优先读 disabled_reason（新版后端写入），没有则回退到验证历史（向后兼容）
@@ -2035,6 +2046,10 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
       await fetchCurrentAccount(antigravityRuntimeTarget)
       setMessage({ text: t('messages.switched', { email: maskAccountText(account.email) }) })
     } catch (e) {
+      const errorText = String(e).replace(/^Error:\s*/, '')
+      if (errorText === 'ANTIGRAVITY_INSUFFICIENT_SCOPE') {
+        void fetchAccounts()
+      }
       const raw = formatSwitchError(e)
       if (!raw.startsWith('APP_PATH_NOT_FOUND:')) {
         setMessage({
@@ -3184,6 +3199,18 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
             {isPendingAntigravityAccount(account) && (
               <span className="status-pill warning">{t('codex.pendingAuth.badge', '待授权')}</span>
             )}
+            {!isPendingAntigravityAccount(account) && lacksAicodeScope(account) && (
+              <span
+                className="status-pill warning"
+                title={t(
+                  'messages.antigravityInsufficientScope',
+                  'This account is missing the required https://www.googleapis.com/auth/aicode scope. Click Reauthorize on the account card before switching.',
+                )}
+              >
+                <AlertTriangle size={12} />
+                {t('accounts.status.missingAicodeScope', 'Reauthorize required')}
+              </span>
+            )}
             {(() => {
               const vBadge = getVerificationBadge(account)
               return vBadge ? (
@@ -3245,7 +3272,7 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           <div className="card-footer">
             <span className="card-date">{formatDate(account.created_at)}</span>
             <div className="card-actions">
-              {isPendingAntigravityAccount(account) && (
+              {isPendingAntigravityAccount(account) ? (
                 <button
                   type="button"
                   className="card-action-btn pending-auth-action"
@@ -3253,6 +3280,16 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                   title={t('common.shared.addModal.oauth', 'OAuth 授权')}
                 >
                   <Globe size={14} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`card-action-btn${lacksAicodeScope(account) ? ' is-warning' : ''}`}
+                  onClick={() => openPendingOAuthAccount(account)}
+                  title={t('common.reauthorize', 'Reauthorize')}
+                  aria-label={t('common.reauthorize', 'Reauthorize')}
+                >
+                  <KeyRound size={14} />
                 </button>
               )}
               {(hasQuotaError || hasVerificationIssue) && (
@@ -3660,6 +3697,18 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
             </button>
             <button
               type="button"
+              className={`${styles.noteBtn} ${lacksAicodeScope(account) ? styles.reauthWarningBtn : ''}`}
+              onClick={(event) => {
+                event.stopPropagation()
+                openPendingOAuthAccount(account)
+              }}
+              title={t('common.reauthorize', 'Reauthorize')}
+              aria-label={t('common.reauthorize', 'Reauthorize')}
+            >
+              <KeyRound size={12} />
+            </button>
+            <button
+              type="button"
               className={styles.switchBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -3909,6 +3958,18 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
                 {isPendingAntigravityAccount(account) && (
                   <span className="status-pill warning">{t('codex.pendingAuth.badge', '待授权')}</span>
                 )}
+                {!isPendingAntigravityAccount(account) && lacksAicodeScope(account) && (
+                  <span
+                    className="status-pill warning"
+                    title={t(
+                      'messages.antigravityInsufficientScope',
+                      'This account is missing the required https://www.googleapis.com/auth/aicode scope. Click Reauthorize on the account card before switching.',
+                    )}
+                  >
+                    <AlertTriangle size={12} />
+                    {t('accounts.status.missingAicodeScope', 'Reauthorize required')}
+                  </span>
+                )}
               </div>
               <div className="account-sub-line antigravity-account-meta-inline">
                 {renderAccountNoteChip(account)}
@@ -3978,9 +4039,19 @@ export function useAccountsPageController({ onNavigate }: AccountsPageProps) {
           </td>
           <td className="sticky-action-cell table-action-cell">
             <div className="action-buttons">
-              {isPendingAntigravityAccount(account) && (
+              {isPendingAntigravityAccount(account) ? (
                 <button type="button" className="action-btn" onClick={() => openPendingOAuthAccount(account)} title={t('common.shared.addModal.oauth', 'OAuth 授权')}>
                   <Globe size={16} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`action-btn${lacksAicodeScope(account) ? ' is-warning' : ''}`}
+                  onClick={() => openPendingOAuthAccount(account)}
+                  title={t('common.reauthorize', 'Reauthorize')}
+                  aria-label={t('common.reauthorize', 'Reauthorize')}
+                >
+                  <KeyRound size={16} />
                 </button>
               )}
               {(hasQuotaError || hasVerificationIssue) && (

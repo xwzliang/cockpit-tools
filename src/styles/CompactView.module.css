@@ -408,6 +408,12 @@
   background: color-mix(in srgb, var(--primary) 10%, var(--bg-secondary));
 }
 
+.reauthWarningBtn {
+  color: var(--warning, #d97706);
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}
+
 .current {
   flex-shrink: 0;
   width: 20px;
