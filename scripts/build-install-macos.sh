@@ -138,30 +138,66 @@ ensure_build_dependencies() {
   printf 'Cargo: %s\n' "$(cargo --version)"
 }
 
+# A clean Apple Silicon release build used about 3.4 GiB at peak,
+# including the Go cache. Leave roughly 1 GiB of headroom for bundling
+# and differences in local caches.
+MIN_BUILD_SPACE_MIB=4608
+
 available_build_space_kib() {
   local available=""
-  available="$(df -Pk "$REPO_ROOT" | awk 'NR == 2 {print $4}')" || die "Unable to check available build space."
-  [[ "$available" =~ ^[0-9]+$ ]] || die "Invalid available disk space reported by df: $available"
+  if ! available="$(df -Pk "$REPO_ROOT" | awk 'NR == 2 {print $4}')"; then
+    printf 'Error: Unable to check available build space.\n' >&2
+    return 1
+  fi
+  if [[ ! "$available" =~ ^[0-9]+$ ]]; then
+    printf 'Error: Invalid available disk space reported by df: %s\n' "$available" >&2
+    return 1
+  fi
   printf '%s\n' "$available"
 }
 
+cleanup_build_artifacts() {
+  log "Less than $MIN_BUILD_SPACE_MIB MiB available; removing Cargo debug, incremental, and release artifacts"
+  # Clean generated output only. Installed applications and source files remain intact.
+  cargo clean --target-dir "$REPO_ROOT/target"
+}
+
 ensure_build_space() {
-  # A clean Apple Silicon release build used about 3.4 GiB at peak,
-  # including the Go cache. Leave roughly 1 GiB of headroom for bundling
-  # and differences in local caches.
-  local minimum_mib=4608
-  local minimum_kib=$((minimum_mib * 1024))
+  local minimum_kib=$((MIN_BUILD_SPACE_MIB * 1024))
   local available_kib=""
   available_kib="$(available_build_space_kib)" || exit 1
-  log "Available build space: $((available_kib / 1024)) MiB (minimum: $minimum_mib MiB)"
+  log "Available build space: $((available_kib / 1024)) MiB (minimum: $MIN_BUILD_SPACE_MIB MiB)"
 
   if (( available_kib < minimum_kib )); then
-    log "Less than $minimum_mib MiB available; removing Cargo debug, incremental, and release artifacts"
-    # Clean generated output only. Installed applications and source files remain intact.
-    cargo clean --target-dir "$REPO_ROOT/target"
+    cleanup_build_artifacts
     available_kib="$(available_build_space_kib)" || exit 1
     log "Available space after cleanup: $((available_kib / 1024)) MiB"
-    (( available_kib >= minimum_kib )) || die "Less than $minimum_mib MiB remains after cleanup. Free additional disk space before building."
+    (( available_kib >= minimum_kib )) || die "Less than $MIN_BUILD_SPACE_MIB MiB remains after cleanup. Free additional disk space before building."
+  fi
+}
+
+cleanup_space_after_install() {
+  local minimum_kib=$((MIN_BUILD_SPACE_MIB * 1024))
+  local available_kib=""
+  if ! available_kib="$(available_build_space_kib)"; then
+    log "Warning: skipping post-install disk space check."
+    return 0
+  fi
+  log "Available space after installation: $((available_kib / 1024)) MiB (minimum: $MIN_BUILD_SPACE_MIB MiB)"
+
+  if (( available_kib < minimum_kib )); then
+    if ! cleanup_build_artifacts; then
+      log "Warning: failed to clean Cargo artifacts after installation."
+      return 0
+    fi
+    if available_kib="$(available_build_space_kib)"; then
+      log "Available space after cleanup: $((available_kib / 1024)) MiB"
+      if (( available_kib < minimum_kib )); then
+        log "Warning: less than $MIN_BUILD_SPACE_MIB MiB remains after cleanup. Free additional disk space before the next build and installation."
+      fi
+    else
+      log "Warning: unable to re-check available disk space after cleanup."
+    fi
   fi
 }
 
@@ -269,6 +305,8 @@ if [[ "$SELECTED_IDENTITY" == "-" ]]; then
 else
   printf 'Certificate signing was used. This script does not notarize the app.\n'
 fi
+
+cleanup_space_after_install
 
 if [[ "$LAUNCH_APP" == "1" ]]; then
   log "Launching application: $DEST"
