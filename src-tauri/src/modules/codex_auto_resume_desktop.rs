@@ -164,6 +164,7 @@ pub(super) fn resume(task: InterruptedCodexTask, prompt: String, token: Option<u
         5 => return Err("The desktop chat has a draft or its window changed. Cockpit preserved the draft.".into()),
         6 => return Err("The desktop editor could not accept the recovery text.".into()),
         8 => return Err(DRAFT_PENDING.into()),
+        9 => return Err("Could not read the desktop chat composer via Accessibility.".into()),
         _ => return Err("The desktop did not acknowledge the Send action.".into()),
     }
     let start = Instant::now();

@@ -126,6 +126,36 @@ private func selectedChat(_ id: UUID, in app: NSRunningApplication) -> Bool {
 private let recoveryMutex = NSLock()
 private var requestedAccessibility = false
 
+func desktopWaitFailure(identified: Bool, sawComposer: Bool) -> Int32 {
+    if !identified { return 4 }
+    return sawComposer ? 5 : 9
+}
+
+// Chromium keeps web contents out of the AX tree until an AT opts in or
+// queries a point inside the window. Match Antigravity's opt-in and nudge
+// lazy hit-test accessibility when the focused window exposes no composer.
+private func enableChromiumAccessibility(_ application: AXUIElement) {
+    AXUIElementSetAttributeValue(application, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+private func nudgeChromiumAccessibility(_ application: AXUIElement, in window: AXUIElement) {
+    guard let pos = attribute(window, "AXPosition"), CFGetTypeID(pos) == AXValueGetTypeID(),
+          let size = attribute(window, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return }
+    var origin = CGPoint.zero
+    var dimensions = CGSize.zero
+    guard AXValueGetValue(pos as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+          dimensions.width > 0, dimensions.height > 0 else { return }
+    var hit: AXUIElement?
+    _ = AXUIElementCopyElementAtPosition(
+        application,
+        Float(origin.x + dimensions.width / 2),
+        Float(origin.y + dimensions.height / 2),
+        &hit
+    )
+}
+
 // Called off the main thread. The caller checks the failed turn before submission
 // and verifies the new user turn in Codex history after the click.
 @_cdecl("cockpit_resume_codex_desktop")
@@ -149,13 +179,19 @@ public func resumeCodexDesktop(_ pid: Int32, _ thread: UnsafePointer<CChar>,
     let link = URL(string: "codex://threads/" + id.uuidString.lowercased())!
     let opened = DispatchSemaphore(value: 0)
     var openedPID: pid_t?
-    NSWorkspace.shared.open([link], withApplicationAt: bundle, configuration: NSWorkspace.OpenConfiguration()) { instance, _ in
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = true
+    NSWorkspace.shared.open([link], withApplicationAt: bundle, configuration: configuration) { instance, _ in
         openedPID = instance?.processIdentifier
         opened.signal()
     }
     guard opened.wait(timeout: .now() + 5) == .success, openedPID == pid else { return 4 }
+    if !app.isActive {
+        app.activate(options: [])
+    }
     let application = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(application, 1)
+    enableChromiumAccessibility(application)
     let priorDraft = previous.map { String(cString: $0) }
     func available(_ editor: AXUIElement) -> Bool {
         if let priorDraft, hasRecoveryText(editor, priorDraft) { return true }
@@ -165,24 +201,34 @@ public func resumeCodexDesktop(_ pid: Int32, _ thread: UnsafePointer<CChar>,
     // Navigation and rendering complete separately. The app can already copy
     // the target link while the previous chat's editor is still on screen.
     var identified = false
+    var sawComposer = false
     var editor: AXUIElement?
     var window: AXUIElement?
     while Date() < deadline {
         if !identified { identified = selectedChat(id, in: app) }
-        if identified, let current = elementAttribute(application, "AXFocusedWindow"),
-           let candidate = composer(in: current), available(candidate) {
-            Thread.sleep(forTimeInterval: 0.25)
-            if selectedChat(id, in: app),
-               elementAttribute(application, "AXFocusedWindow") == current,
-               let live = composer(in: current), live == candidate, available(live) {
-                window = current
-                editor = live
-                break
+        if identified, let current = elementAttribute(application, "AXFocusedWindow") {
+            if let candidate = composer(in: current) {
+                sawComposer = true
+                if available(candidate) {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if selectedChat(id, in: app),
+                       elementAttribute(application, "AXFocusedWindow") == current,
+                       let live = composer(in: current), live == candidate, available(live) {
+                        window = current
+                        editor = live
+                        break
+                    }
+                }
+            } else {
+                enableChromiumAccessibility(application)
+                nudgeChromiumAccessibility(application, in: current)
             }
         }
         Thread.sleep(forTimeInterval: 0.2)
     }
-    guard let window, let editor else { return identified ? 5 : 4 }
+    guard let window, let editor else {
+        return desktopWaitFailure(identified: identified, sawComposer: sawComposer)
+    }
     guard app.isActive, elementAttribute(editor, "AXWindow") == window, available(editor) else { return 5 }
     guard stillEligible(context) else { return 3 }
     let prompt = String(cString: message)
