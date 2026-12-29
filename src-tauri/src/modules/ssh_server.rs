@@ -1211,17 +1211,8 @@ pub fn build_antigravity_projection_bundle(
     let token_content = serde_json::to_string_pretty(&token_json)
         .map_err(|e| format!("序列化 Antigravity Token 失败: {}", e))?;
 
-    let keyring_json = serde_json::json!({
-        "token": {
-            "access_token": account.token.access_token,
-            "token_type": "Bearer",
-            "refresh_token": account.token.refresh_token,
-            "expiry": expiry,
-        },
-        "auth_method": "consumer",
-    });
-    let keyring_payload = serde_json::to_string(&keyring_json)
-        .map_err(|e| format!("序列化 Antigravity Keyring 凭据失败: {}", e))?;
+    let keyring_payload =
+        super::antigravity_credential::build_antigravity_credential_payload(account)?;
 
     let marker_json = serde_json::json!({
         "account_id": account.id,
@@ -1302,12 +1293,15 @@ if previous:
     if current.returncode or not may_refresh_keyring(stored,pathlib.Path(previous).read_bytes(),incoming):
         write_result(SKIPPED,"")
         sys.exit(0)
-    # Change the password in place so a failed renewal cannot remove the login.
+else:
+    current=subprocess.run(lookup[:-1],capture_output=True)
+    if current.returncode not in (0, 44):
+        write_result(1,"Could not check the remote Keychain item")
+        sys.exit(0)
+# Keep the ACL and existing login intact if the update fails.
+if current.returncode == 0:
     args.insert(2,"-U")
     args.remove("-A")
-else:
-    # Account switches replace the item to match the local macOS switch ACL.
-    subprocess.run([args[0],"delete-generic-password","-s","gemini","-a","antigravity"],capture_output=True,text=True)
 result=subprocess.run(args,capture_output=True,text=True)
 code,error=result.returncode,result.stderr
 if code == 0:
@@ -1374,6 +1368,15 @@ fn build_antigravity_upload_script(
         format!(
             r#"
 previous_snapshot="$tmp_dir/previous"
+if [ "$(uname -s)" = Darwin ]; then
+  # A background refresh must never switch a desktop back from a unified login.
+  for selector in antigravity-unified-session jetski-standalone-oauth-token-unified-session; do
+    if [ -e "$antigravity_home/$selector" ] || [ -L "$antigravity_home/$selector" ]; then
+      printf 'cockpit-antigravity-session-changed\n'
+      exit 0
+    fi
+  done
+fi
 cat > "$tmp_dir/antigravity_ssh_refresh.py" <<'__COCKPIT_REFRESH_CHECK__'
 {helper}
 __COCKPIT_REFRESH_CHECK__
@@ -1455,11 +1458,11 @@ cat <<'__COCKPIT_ANTIGRAVITY_PAYLOAD__' | while IFS='	' read -r rel mode expecte
 done
 }}
 
+__COCKPIT_MACOS_KEYCHAIN__
+
 if [ -z "$previous_snapshot" ]; then
   install_projection
 fi
-
-__COCKPIT_MACOS_KEYCHAIN__
 
 if [ "$(uname -s)" = Linux ]; then
   USER_BUS="/run/user/$(id -u)/bus"
@@ -1526,6 +1529,7 @@ python3 "$tmp_dir/cli.py" $cli_keyring_fallback
 #[derive(PartialEq)]
 enum AntigravityUploadOutcome {
     Skipped,
+    SessionChanged,
     Desktop,
     CliOnly,
 }
@@ -1545,10 +1549,14 @@ async fn upload_and_verify_antigravity_bundle(
     .await
     .map_err(|e| format!("ssh_remote_write_failed: {}", sanitize_error(e)))?;
 
-    if previous_hash.is_some()
-        && output.lines().any(|line| line.trim() == "cockpit-antigravity-refresh-skipped")
-    {
-        return Ok(AntigravityUploadOutcome::Skipped);
+    if previous_hash.is_some() {
+        for line in output.lines().map(str::trim) {
+            match line {
+                "cockpit-antigravity-session-changed" => return Ok(AntigravityUploadOutcome::SessionChanged),
+                "cockpit-antigravity-refresh-skipped" => return Ok(AntigravityUploadOutcome::Skipped),
+                _ => {}
+            }
+        }
     }
     for file in bundle.files.iter().filter(|file| {
         previous_hash.is_none() || file.relative_path != ".cockpit_antigravity_auth.json"
@@ -1604,9 +1612,15 @@ fn persist_antigravity_sync_status(
     Ok(result)
 }
 
-fn reload_antigravity_script() -> &'static str {
+fn reload_antigravity_script(account_id: &str) -> String {
     r#"set -eu
 if [ "$(uname -s)" = "Darwin" ]; then
+  antigravity_home=$1
+  desktop_session() {
+    python3 - "$antigravity_home" '__ACCOUNT_ID__' "$1" <<'SESSION_PY'
+__MACOS_SESSION__
+SESSION_PY
+  }
   for app in "$HOME/Applications/Antigravity.app" /Applications/Antigravity.app; do
     [ -d "$app" ] || continue
     pids="$(ps -u "$(id -u)" -o pid= -o comm= | awk -v executable="$app/Contents/MacOS/Antigravity" '$2 == executable { print $1 }')"
@@ -1621,24 +1635,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
     for pid in $pids; do
       if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" || exit 1; fi
     done
-    python3 - "${1:-~/.gemini}" <<'ACK_PY'
-import json, os, pathlib, tempfile
-home = pathlib.Path(os.path.expanduser(os.path.expandvars(__import__('sys').argv[1])))
-marker = home / '.cockpit_antigravity_auth.json'
-storage = pathlib.Path.home() / 'Library/Application Support/Antigravity/app_storage.json'
-if marker.exists() and storage.exists():
-    email = json.loads(marker.read_text()).get('account_email')
-    data = json.loads(storage.read_text())
-    if email and data.get('jetski.onboarding.lastLoginUsername') and data.get('jetski.onboarding.lastLoginIsGcpTos') in ('true', 'false'):
-        data['jetski.onboarding.lastLoginUsername'] = email
-        fd, temporary = tempfile.mkstemp(dir=storage.parent, prefix='.cockpit-ack-')
-        try:
-            with os.fdopen(fd, 'w') as output:
-                json.dump(data, output, ensure_ascii=False)
-            os.replace(temporary, storage)
-        finally:
-            if os.path.exists(temporary): os.unlink(temporary)
-ACK_PY
+    if ! desktop_session prepare; then
+      # Don't leave a previously running desktop closed on a profile error.
+      open -n -a "$app" || true
+      exit 1
+    fi
     open -n -a "$app" || exit 1
     new_pids=""
     for attempt in 1 2 3 4 5; do
@@ -1650,9 +1651,14 @@ ACK_PY
       printf 'antigravity_restart_failed: no fresh desktop process\n' >&2
       exit 1
     fi
+    sleep 2
+    kill -0 $new_pids 2>/dev/null || exit 1
+    desktop_session verify
     printf 'desktop-relaunched\n'
     exit 0
   done
+  desktop_session prepare
+  desktop_session verify
   printf 'no-antigravity-process\n'
   exit 0
 fi
@@ -1732,14 +1738,16 @@ fi
 printf 'processes-terminated\n'
 exit 0
 "#
+    .replace("__MACOS_SESSION__", include_str!("antigravity_ssh_macos.py"))
+    .replace("__ACCOUNT_ID__", &STANDARD.encode(account_id))
 }
 
-async fn reload_remote_antigravity_server(server: &SshServer) -> Result<(), String> {
+async fn reload_remote_antigravity_server(server: &SshServer, account_id: &str) -> Result<(), String> {
     let output = run_ssh(
         server,
         APP_SERVER_RELOAD_TIMEOUT_SECS,
         &["sh", "-s", "--", &server.antigravity_home],
-        Some(reload_antigravity_script().to_string()),
+        Some(reload_antigravity_script(account_id)),
     )
     .await
     .map_err(|e| format!("ssh_remote_antigravity_reload_failed: {}", sanitize_error(e)))?;
@@ -1777,7 +1785,7 @@ async fn sync_antigravity_account_to_server(
             .map_err(|e| format!("antigravity_bundle_failed: {}", sanitize_error(e)))?;
         let outcome = upload_and_verify_antigravity_bundle(&server, &bundle, None).await?;
         if outcome == AntigravityUploadOutcome::Desktop {
-            reload_remote_antigravity_server(&server).await?;
+            reload_remote_antigravity_server(&server, &bundle.account_id).await?;
         }
         Ok::<_, String>(bundle)
     }
@@ -1980,15 +1988,25 @@ async fn sync_antigravity_ssh_renewal(
     previous: &SshAntigravitySyncStatus,
 ) -> Result<Option<SshAntigravitySyncResult>, String> {
     validate_server(server)?;
-    if upload_and_verify_antigravity_bundle(server, bundle, Some(&previous.bundle_hash)).await? == AntigravityUploadOutcome::Skipped {
-        return Ok(None);
-    }
+    let outcome = upload_and_verify_antigravity_bundle(server, bundle, Some(&previous.bundle_hash)).await?;
     // Remote task recovery uses synced_at as the account switch time.
-    persist_antigravity_sync_status(&server.id, SshAntigravitySyncStatus {
-        bundle_hash: bundle.bundle_hash.clone(),
-        ..previous.clone()
-    }).map(Some)
+    let status = match outcome {
+        AntigravityUploadOutcome::Skipped => return Ok(None),
+        AntigravityUploadOutcome::SessionChanged => SshAntigravitySyncStatus {
+            verified: false,
+            error: Some(ANTIGRAVITY_SESSION_CHANGED.into()),
+            ..previous.clone()
+        },
+        _ => SshAntigravitySyncStatus {
+            bundle_hash: bundle.bundle_hash.clone(),
+            ..previous.clone()
+        },
+    };
+    persist_antigravity_sync_status(&server.id, status).map(Some)
 }
+
+const ANTIGRAVITY_SESSION_CHANGED: &str =
+    "Antigravity switched to a unified session on this Mac. Sync an account to resume management.";
 
 fn select_remote_antigravity_account<'a>(server: &SshServer, accounts: &'a [Account]) -> Option<&'a Account> {
     let threshold = server.antigravity_account_policy.as_ref()?.quota_threshold;
@@ -2010,7 +2028,8 @@ pub async fn run_remote_antigravity_auto_switch() -> Result<(), String> {
     let accounts = account::list_accounts()?;
     for server in store.servers.iter().filter(|s| s.sync_on_antigravity_switch && independent_antigravity(s)) {
         if server.last_antigravity_sync.as_ref().is_some_and(|status|
-            !status.verified && now_timestamp() - status.synced_at < 60) {
+            !status.verified && (status.error.as_deref() == Some(ANTIGRAVITY_SESSION_CHANGED)
+                || now_timestamp() - status.synced_at < 60)) {
             continue;
         }
         let Some(target) = select_remote_antigravity_account(server, &accounts) else { continue; };
@@ -2249,7 +2268,7 @@ compile(writers[0], 'generated-keychain-writer.py', 'exec')
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let fixtures = [
             ("uname", "#!/bin/sh\necho Darwin\n"),
-            ("security", "#!/bin/sh\n[ \"$COCKPIT_GUI_TEST\" = 1 ] || exit 1\n[ \"$2\" != -U ] || exit 1\nif [ \"$1\" = find-generic-password ]; then\n  sed -n '/^go-keyring-base64:/p' \"$HOME/gui-keychain-call\"\n  exit\nfi\nprintf '%s\\n' \"$@\" > \"$HOME/gui-keychain-call\"\n"),
+            ("security", "#!/bin/sh\n[ \"$COCKPIT_GUI_TEST\" = 1 ] || exit 1\n[ \"$2\" != -U ] || exit 1\nif [ \"$1\" = find-generic-password ]; then\n  [ -f \"$HOME/gui-keychain-call\" ] || exit 44\n  sed -n '/^go-keyring-base64:/p' \"$HOME/gui-keychain-call\"\n  exit\nfi\nprintf '%s\\n' \"$@\" > \"$HOME/gui-keychain-call\"\n"),
             ("launchctl", "#!/usr/bin/python3\nimport sys,plistlib,subprocess,os\nif sys.argv[1]=='bootstrap':\n p=plistlib.load(open(sys.argv[-1],'rb'))\n sys.exit(subprocess.run(p['ProgramArguments'],env=dict(os.environ,COCKPIT_GUI_TEST='1')).returncode)\n")
         ];
         for (name, text) in fixtures {
@@ -2277,7 +2296,7 @@ compile(writers[0], 'generated-keychain-writer.py', 'exec')
         let dir = std::env::temp_dir().join(format!("cockpit-macos-sync-{}", Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/uname"), "#!/bin/sh\necho Darwin\n").unwrap();
-        std::fs::write(dir.join("bin/security"), "#!/bin/sh\nif [ \"$1\" = find-generic-password ]; then\n  sed -n '/^go-keyring-base64:/p' \"$HOME/keychain-call\"\n  exit\nfi\nprintf '%s\\n' \"$@\" > \"$HOME/keychain-call\"\n").unwrap();
+        std::fs::write(dir.join("bin/security"), "#!/bin/sh\nif [ \"$1\" = find-generic-password ]; then\n  [ -f \"$HOME/keychain-call\" ] || exit 44\n  sed -n '/^go-keyring-base64:/p' \"$HOME/keychain-call\"\n  exit\nfi\nprintf '%s\\n' \"$@\" > \"$HOME/keychain-call\"\n").unwrap();
         std::fs::write(dir.join("bin/launchctl"), "#!/usr/bin/python3\nimport sys,plistlib,subprocess\nif sys.argv[1]=='bootstrap':\n p=plistlib.load(open(sys.argv[-1],'rb'))\n sys.exit(subprocess.run(p['ProgramArguments']).returncode)\n").unwrap();
         #[cfg(unix)] {
             use std::os::unix::fs::PermissionsExt;
@@ -2391,6 +2410,19 @@ esac
             run(&original, None);
             let token_path = home.join(".gemini/jetski-standalone-oauth-token");
             let marker_path = home.join(".gemini/.cockpit_antigravity_auth.json");
+            if platform == "Darwin" {
+                let selector = home.join(".gemini/antigravity-unified-session");
+                std::fs::write(&selector, "").unwrap();
+                let keyring = std::fs::read(home.join("keyring")).unwrap();
+                assert_eq!(run(&renewed, Some(original.bundle_hash.as_str())).trim(),
+                    "cockpit-antigravity-session-changed");
+                assert!(selector.exists());
+                assert_eq!(std::fs::read(home.join("keyring")).unwrap(), keyring);
+                assert_eq!(std::fs::read_to_string(&token_path).unwrap(), original.files[0].content);
+                std::fs::remove_file(selector).unwrap();
+                // Full switches must update an existing item without deleting its ACL.
+                run(&original, None);
+            }
             let mut marker: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
             marker["synced_at"] = 1.into();
             let marker = marker.to_string();
@@ -2424,7 +2456,7 @@ esac
             assert!(!keyring.exists());
             assert_eq!(std::fs::read_to_string(&token_path).unwrap(), renewed.files[0].content);
             if platform == "Darwin" {
-                assert_eq!(std::fs::read_to_string(home.join("keyring-operations")).unwrap(), "delete\n-s\n-U\n-U\n");
+                assert_eq!(std::fs::read_to_string(home.join("keyring-operations")).unwrap(), "-s\n-U\n-U\n-U\n");
             }
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -2625,11 +2657,12 @@ printf '{"quota":{"remaining":0}}\n'
             None,
             None,
         );
-        let account = Account::new(
+        let mut account = Account::new(
             "test_id".to_string(),
             "user@example.com".to_string(),
             token,
         );
+        account.token.id_token = Some("test-id-token".into());
 
         let bundle = build_antigravity_projection_bundle(&account).unwrap();
         assert_eq!(bundle.account_id, "test_id");
@@ -2650,6 +2683,8 @@ printf '{"quota":{"remaining":0}}\n'
         assert_eq!(cli_file.mode, 0o600);
         let content: serde_json::Value = serde_json::from_str(&cli_file.content).unwrap();
         assert_eq!(content["id_token_email"], "user@example.com");
+        assert_eq!(content["id_token"], "test-id-token");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&bundle.keyring_payload).unwrap(), content);
 
         let marker_file = bundle
             .files
@@ -2660,9 +2695,70 @@ printf '{"quota":{"remaining":0}}\n'
         assert!(marker_file.content.contains("cockpit-tools"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn macos_antigravity_reload_selects_personal_login_even_when_closed() {
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+        let home = std::env::temp_dir().join(format!("ag-reload-{}", Uuid::new_v4()));
+        let profile = home.join("Library/Application Support/Antigravity");
+        let gemini = home.join("custom home");
+        let bin = home.join("bin");
+        for dir in [&profile, &gemini, &bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for (name, script) in [("uname", "echo Darwin"), ("ps", "exit 0"), ("open", "exit 1")] {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let bundle = build_antigravity_projection_bundle(&remote_account("target", 100)).unwrap();
+        for file in &bundle.files {
+            let path = gemini.join(&file.relative_path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &file.content).unwrap();
+        }
+        let storage = profile.join("app_storage.json");
+        let preferences = serde_json::json!({
+            "agy.onboarding.lastLoginUsername": "old@example.test",
+            "agy.onboarding.lastLoginIsGcpTos": "false",
+            "jetski.onboarding.lastLoginUsername": "unacknowledged",
+            "telemetryEnabled": false,
+        });
+        fs::write(&storage, preferences.to_string()).unwrap();
+        let selectors = [
+            gemini.join("antigravity-unified-session"),
+            gemini.join("jetski-standalone-oauth-token-unified-session"),
+            profile.join("credential-user-scope"),
+        ];
+        for path in &selectors {
+            fs::write(path, "").unwrap();
+        }
+        let run = |id| {
+            let mut child = std::process::Command::new("sh")
+                .args(["-s", "--", "~/custom home"])
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().unwrap();
+            child.stdin.take().unwrap().write_all(reload_antigravity_script(id).as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        assert!(!run("stale").status.success());
+        assert!(selectors.iter().all(|path| path.exists()));
+        let output = run("target");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"no-antigravity-process\n");
+        assert!(selectors.iter().all(|path| !path.exists()));
+        let mut expected = preferences;
+        expected["agy.onboarding.lastLoginUsername"] = "target@example.test".into();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(storage).unwrap()).unwrap(), expected);
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn antigravity_reload_script_contains_process_detection_and_relaunch() {
-        let script = reload_antigravity_script();
+        let script = reload_antigravity_script("test");
         assert!(script.contains("antigravity"));
         assert!(script.contains("DBUS_SESSION_BUS_ADDRESS="));
         assert!(script.contains("desktop-relaunched"));

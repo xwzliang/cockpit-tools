@@ -89,7 +89,7 @@ fn parse_antigravity_system_credential(
     })
 }
 
-fn build_antigravity_credential_payload(account: &Account) -> Result<String, String> {
+pub(crate) fn build_antigravity_credential_payload(account: &Account) -> Result<String, String> {
     let expiry = chrono::DateTime::from_timestamp(account.token.expiry_timestamp, 0)
         .unwrap_or_else(chrono::Utc::now)
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
