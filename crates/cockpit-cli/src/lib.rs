@@ -2,16 +2,17 @@ pub mod cli_host;
 pub mod commands;
 pub mod config_registry;
 pub mod output;
+pub mod platform;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
-use cockpit_core::modules::{cursor_account, github_copilot_account};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tabled::{Table, Tabled};
 
-use crate::commands::{config::ConfigCmd, logs::LogsCmd, system::SystemCmd};
+use crate::commands::{
+    account::AccountCmd, config::ConfigCmd, instance::InstanceCmd, logs::LogsCmd, system::SystemCmd,
+};
 use crate::output::{CliContext, CliError, ExitCode, OutputFormat};
 
 #[derive(Parser)]
@@ -89,6 +90,24 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Combined cross-platform status dashboard (all 18 platforms, instances, IPC)
+    Status {
+        /// Compact single-line summary
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Unified account management across all 18 platforms
+    #[command(alias = "acc")]
+    Account {
+        #[command(subcommand)]
+        action: AccountCmd,
+    },
+    /// Manage multi-instance profiles across all 15 instance stores
+    #[command(alias = "inst")]
+    Instance {
+        #[command(subcommand)]
+        action: InstanceCmd,
+    },
     /// Inspect and update all 186 UserConfig fields and auxiliary settings stores
     Config {
         #[command(subcommand)]
@@ -120,6 +139,102 @@ pub enum Commands {
         #[arg(long, default_value = "config", value_parser = ["config", "envelope"])]
         target: String,
     },
+    /// Antigravity accounts (shorthand for `account ... antigravity`)
+    #[command(alias = "ag")]
+    Antigravity {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Codex accounts (shorthand for `account ... codex`)
+    Codex {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Claude accounts (shorthand for `account ... claude`)
+    #[command(alias = "claude-manager")]
+    Claude {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// GitHub Copilot accounts (shorthand for `account ... github-copilot`)
+    #[command(alias = "ghcp", alias = "copilot")]
+    GithubCopilot {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Windsurf accounts
+    Windsurf {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Kiro accounts
+    Kiro {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Cursor accounts
+    Cursor {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Grok accounts
+    Grok {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// CodeBuddy accounts
+    #[command(alias = "cb")]
+    Codebuddy {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// CodeBuddy CN accounts
+    #[command(alias = "cbcn")]
+    CodebuddyCn {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// WorkBuddy accounts
+    #[command(alias = "wb")]
+    Workbuddy {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Qoder accounts
+    Qoder {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Zed accounts
+    Zed {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// ZCode accounts
+    Zcode {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Trae accounts
+    Trae {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Trae Solo accounts
+    TraeSolo {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Trae CN accounts
+    TraeCn {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
+    /// Trae Solo CN accounts
+    TraeSoloCn {
+        #[command(subcommand)]
+        action: PlatformAccountAction,
+    },
     /// Legacy alias: list accounts for a platform
     List { platform: String },
     /// Legacy alias: switch accounts for a specific platform
@@ -128,16 +243,163 @@ pub enum Commands {
     Quota { platform: String },
 }
 
-#[derive(Tabled)]
-struct AccountDisplay {
-    #[tabled(rename = "ID")]
-    id: String,
-    #[tabled(rename = "Email")]
-    email: String,
-    #[tabled(rename = "Plan")]
-    plan: String,
-    #[tabled(rename = "Tags")]
-    tags: String,
+#[derive(Subcommand)]
+pub enum PlatformAccountAction {
+    /// List accounts
+    #[command(alias = "ls")]
+    List {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Show current active account
+    Current,
+    /// Show full details for one account
+    Show { selector: String },
+    /// Switch active account
+    Switch { selector: String },
+    /// Delete one or more accounts
+    #[command(alias = "rm")]
+    Delete { selectors: Vec<String> },
+    /// Refresh token/quota for one or all accounts
+    Refresh {
+        selector: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        current: bool,
+    },
+    /// Import accounts from JSON file or stdin (`-`)
+    ImportJson { file: String },
+    /// Export accounts JSON
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        selectors: Vec<String>,
+    },
+    /// View or modify account tags
+    Tags {
+        selector: String,
+        #[arg(long)]
+        set: Option<String>,
+        #[arg(long)]
+        add: Option<String>,
+        #[arg(long)]
+        remove: Option<String>,
+    },
+    /// Print index file path
+    IndexPath,
+    /// Import account(s) from local IDE/CLI storage
+    ImportLocal,
+    /// Start OAuth / device-code login flow
+    Login {
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        open: bool,
+    },
+    /// Cancel a pending OAuth login flow
+    LoginCancel {
+        #[arg(long)]
+        login_id: Option<String>,
+    },
+    /// Submit pasted OAuth callback URL
+    LoginCallback {
+        login_id: String,
+        callback_url: String,
+    },
+    /// Query or claim daily check-in
+    Checkin {
+        selector: String,
+        #[arg(long)]
+        claim: bool,
+        #[arg(long)]
+        device_id: Option<String>,
+    },
+}
+
+impl PlatformAccountAction {
+    fn into_account_cmd(self, platform: &str) -> AccountCmd {
+        let p = platform.to_string();
+        match self {
+            Self::List { tag, search } => AccountCmd::List {
+                platform: p,
+                tag,
+                search,
+            },
+            Self::Current => AccountCmd::Current { platform: p },
+            Self::Show { selector } => AccountCmd::Show {
+                platform: p,
+                selector,
+            },
+            Self::Switch { selector } => AccountCmd::Switch {
+                platform: p,
+                selector,
+            },
+            Self::Delete { selectors } => AccountCmd::Delete {
+                platform: p,
+                selectors,
+            },
+            Self::Refresh {
+                selector,
+                all,
+                current,
+            } => AccountCmd::Refresh {
+                platform: p,
+                selector,
+                all,
+                current,
+            },
+            Self::ImportJson { file } => AccountCmd::ImportJson { platform: p, file },
+            Self::Export { out, selectors } => AccountCmd::Export {
+                platform: p,
+                out,
+                selectors,
+            },
+            Self::Tags {
+                selector,
+                set,
+                add,
+                remove,
+            } => AccountCmd::Tags {
+                platform: p,
+                selector,
+                set,
+                add,
+                remove,
+            },
+            Self::IndexPath => AccountCmd::IndexPath { platform: p },
+            Self::ImportLocal => AccountCmd::ImportLocal { platform: p },
+            Self::Login { no_wait, open } => AccountCmd::Login {
+                platform: p,
+                no_wait,
+                open,
+            },
+            Self::LoginCancel { login_id } => AccountCmd::LoginCancel {
+                platform: p,
+                login_id,
+            },
+            Self::LoginCallback {
+                login_id,
+                callback_url,
+            } => AccountCmd::LoginCallback {
+                platform: p,
+                login_id,
+                callback_url,
+            },
+            Self::Checkin {
+                selector,
+                claim,
+                device_id,
+            } => AccountCmd::Checkin {
+                platform: p,
+                selector,
+                claim,
+                device_id,
+            },
+        }
+    }
 }
 
 pub async fn run_with_exit_code() -> i32 {
@@ -208,6 +470,9 @@ pub async fn run_with_exit_code() -> i32 {
 
 async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str, Result<(), CliError>) {
     match command {
+        Some(Commands::Status { compact }) => ("status", commands::status::run(ctx, compact)),
+        Some(Commands::Account { action }) => ("account", commands::account::run(ctx, action).await),
+        Some(Commands::Instance { action }) => ("instance", commands::instance::run(ctx, action)),
         Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action)),
         Some(Commands::Logs { action }) => ("logs", commands::logs::run(ctx, action)),
         Some(Commands::System { action }) => ("system", commands::system::run(ctx, action)),
@@ -249,13 +514,113 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
             println!("{}", serde_json::to_string_pretty(&schema).unwrap());
             ("schema", Ok(()))
         }
-        Some(Commands::List { platform }) => ("list", legacy_list(ctx, &platform)),
-        Some(Commands::Switch { platform, account }) => ("switch", legacy_switch(&platform, &account)),
+        Some(Commands::Antigravity { action }) => (
+            "antigravity",
+            commands::account::run(ctx, action.into_account_cmd("antigravity")).await,
+        ),
+        Some(Commands::Codex { action }) => (
+            "codex",
+            commands::account::run(ctx, action.into_account_cmd("codex")).await,
+        ),
+        Some(Commands::Claude { action }) => (
+            "claude",
+            commands::account::run(ctx, action.into_account_cmd("claude")).await,
+        ),
+        Some(Commands::GithubCopilot { action }) => (
+            "github-copilot",
+            commands::account::run(ctx, action.into_account_cmd("github-copilot")).await,
+        ),
+        Some(Commands::Windsurf { action }) => (
+            "windsurf",
+            commands::account::run(ctx, action.into_account_cmd("windsurf")).await,
+        ),
+        Some(Commands::Kiro { action }) => (
+            "kiro",
+            commands::account::run(ctx, action.into_account_cmd("kiro")).await,
+        ),
+        Some(Commands::Cursor { action }) => (
+            "cursor",
+            commands::account::run(ctx, action.into_account_cmd("cursor")).await,
+        ),
+        Some(Commands::Grok { action }) => (
+            "grok",
+            commands::account::run(ctx, action.into_account_cmd("grok")).await,
+        ),
+        Some(Commands::Codebuddy { action }) => (
+            "codebuddy",
+            commands::account::run(ctx, action.into_account_cmd("codebuddy")).await,
+        ),
+        Some(Commands::CodebuddyCn { action }) => (
+            "codebuddy-cn",
+            commands::account::run(ctx, action.into_account_cmd("codebuddy-cn")).await,
+        ),
+        Some(Commands::Workbuddy { action }) => (
+            "workbuddy",
+            commands::account::run(ctx, action.into_account_cmd("workbuddy")).await,
+        ),
+        Some(Commands::Qoder { action }) => (
+            "qoder",
+            commands::account::run(ctx, action.into_account_cmd("qoder")).await,
+        ),
+        Some(Commands::Zed { action }) => (
+            "zed",
+            commands::account::run(ctx, action.into_account_cmd("zed")).await,
+        ),
+        Some(Commands::Zcode { action }) => (
+            "zcode",
+            commands::account::run(ctx, action.into_account_cmd("zcode")).await,
+        ),
+        Some(Commands::Trae { action }) => (
+            "trae",
+            commands::account::run(ctx, action.into_account_cmd("trae")).await,
+        ),
+        Some(Commands::TraeSolo { action }) => (
+            "trae-solo",
+            commands::account::run(ctx, action.into_account_cmd("trae-solo")).await,
+        ),
+        Some(Commands::TraeCn { action }) => (
+            "trae-cn",
+            commands::account::run(ctx, action.into_account_cmd("trae-cn")).await,
+        ),
+        Some(Commands::TraeSoloCn { action }) => (
+            "trae-solo-cn",
+            commands::account::run(ctx, action.into_account_cmd("trae-solo-cn")).await,
+        ),
+        Some(Commands::List { platform }) => (
+            "account.list",
+            commands::account::run(
+                ctx,
+                AccountCmd::List {
+                    platform,
+                    tag: None,
+                    search: None,
+                },
+            )
+            .await,
+        ),
+        Some(Commands::Switch { platform, account }) => (
+            "account.switch",
+            commands::account::run(
+                ctx,
+                AccountCmd::Switch {
+                    platform,
+                    selector: account,
+                },
+            )
+            .await,
+        ),
         Some(Commands::Quota { platform }) => (
-            "quota",
-            Err(CliError::invalid_args(format!(
-                "Quota subcommand is moving to `cockpit account refresh {platform}` in Phase 2"
-            ))),
+            "account.refresh",
+            commands::account::run(
+                ctx,
+                AccountCmd::Refresh {
+                    platform,
+                    selector: None,
+                    all: false,
+                    current: true,
+                },
+            )
+            .await,
         ),
         None => {
             let mut cmd = Cli::command();
@@ -263,71 +628,6 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
             println!();
             ("help", Ok(()))
         }
-    }
-}
-
-fn legacy_list(ctx: &CliContext, platform: &str) -> Result<(), CliError> {
-    match platform.to_lowercase().as_str() {
-        "cursor" => {
-            let accounts = cursor_account::list_accounts();
-            if ctx.is_machine_output() {
-                return ctx.emit_ok("account.list", &accounts);
-            }
-            display_accounts(
-                accounts
-                    .iter()
-                    .map(|a| AccountDisplay {
-                        id: a.id.clone(),
-                        email: if ctx.mask {
-                            output::mask_email(&a.email)
-                        } else {
-                            a.email.clone()
-                        },
-                        plan: a.membership_type.clone().unwrap_or_default(),
-                        tags: a.tags.as_ref().map(|t| t.join(", ")).unwrap_or_default(),
-                    })
-                    .collect(),
-            );
-            Ok(())
-        }
-        "copilot" | "github_copilot" | "github-copilot" | "ghcp" => {
-            let accounts = github_copilot_account::list_accounts();
-            if ctx.is_machine_output() {
-                return ctx.emit_ok("account.list", &accounts);
-            }
-            display_accounts(
-                accounts
-                    .iter()
-                    .map(|a| AccountDisplay {
-                        id: a.id.clone(),
-                        email: a.github_email.clone().unwrap_or_default(),
-                        plan: a.copilot_plan.clone().unwrap_or_default(),
-                        tags: a.tags.as_ref().map(|t| t.join(", ")).unwrap_or_default(),
-                    })
-                    .collect(),
-            );
-            Ok(())
-        }
-        other => Err(CliError::invalid_args(format!("Unknown platform: {other}"))),
-    }
-}
-
-fn legacy_switch(platform: &str, account: &str) -> Result<(), CliError> {
-    match platform.to_lowercase().as_str() {
-        "cursor" => cursor_account::inject_to_cursor(account)
-            .map(|_| println!("Switched Cursor account to {account}"))
-            .map_err(CliError::general),
-        other => Err(CliError::invalid_args(format!(
-            "Legacy switch does not support `{other}` yet; full 18-platform support arrives in Phase 2"
-        ))),
-    }
-}
-
-fn display_accounts(accounts: Vec<AccountDisplay>) {
-    if accounts.is_empty() {
-        println!("No accounts found.");
-    } else {
-        println!("{}", Table::new(accounts));
     }
 }
 
