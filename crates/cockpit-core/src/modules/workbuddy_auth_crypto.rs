@@ -179,6 +179,17 @@ type KeyCache = (Mutex<KeyState>, Condvar);
 static KEY_STATE: LazyLock<KeyCache> =
     LazyLock::new(|| (Mutex::new(KeyState::default()), Condvar::new()));
 
+static INTERNATIONAL_KEY_STATE: LazyLock<KeyCache> =
+    LazyLock::new(|| (Mutex::new(KeyState::default()), Condvar::new()));
+
+fn key_state(international: bool) -> &'static KeyCache {
+    if international {
+        &INTERNATIONAL_KEY_STATE
+    } else {
+        &KEY_STATE
+    }
+}
+
 /// Windows WorkBuddy 5.12+ separates the launcher from the Electron executable.
 #[cfg(any(target_os = "windows", test))]
 fn versioned_node_executable(
@@ -226,10 +237,23 @@ pub(crate) fn official_node_executable(path: &std::path::Path) -> std::path::Pat
     versioned_node_executable(path, "WorkBuddy.exe", "WorkBuddy-app.exe")
 }
 
-fn load_official_key() -> Result<OfficialKey, String> {
-    let launcher = super::process::resolve_workbuddy_launch_path()?;
-    #[cfg(target_os = "windows")]
-    let launcher = official_node_executable(&launcher);
+#[cfg(any(target_os = "windows", test))]
+fn official_ai_node_executable(path: &std::path::Path) -> std::path::PathBuf {
+    versioned_node_executable(path, "WorkBuddyAI.exe", "WorkBuddyAI-app.exe")
+}
+
+fn load_official_key(international: bool) -> Result<OfficialKey, String> {
+    let launcher = if international {
+        let exe = super::workbuddy_ai_account::resolve_executable()?;
+        #[cfg(target_os = "windows")]
+        let exe = official_ai_node_executable(&exe);
+        exe
+    } else {
+        let exe = super::process::resolve_workbuddy_launch_path()?;
+        #[cfg(target_os = "windows")]
+        let exe = official_node_executable(&exe);
+        exe
+    };
     let mut command = Command::new(launcher);
     command
         .env("ELECTRON_RUN_AS_NODE", "1")
@@ -326,7 +350,11 @@ fn finish_load(cache: &KeyCache, result: Result<OfficialKey, String>) -> Result<
 /// Only call on a blocking worker. Concurrent preparations share one helper,
 /// and failures remain retryable without restarting the host.
 pub(crate) fn prepare() -> Result<(), String> {
-    prepare_with_loader(&KEY_STATE, load_official_key)
+    prepare_with_loader(&KEY_STATE, || load_official_key(false))
+}
+
+pub(crate) fn prepare_international() -> Result<(), String> {
+    prepare_with_loader(&INTERNATIONAL_KEY_STATE, || load_official_key(true))
 }
 
 fn prepare_with_loader(
@@ -359,13 +387,13 @@ fn prepare_with_loader(
     finish_load(cache, load())
 }
 
-fn cached_key() -> Result<Arc<OfficialKey>, String> {
-    let cache = &*KEY_STATE;
+fn cached_key(international: bool) -> Result<Arc<OfficialKey>, String> {
+    let cache = key_state(international);
     cached_key_or_start(cache, || {
         std::thread::Builder::new()
             .name("workbuddy-auth-key".into())
             .spawn(move || {
-                let _ = finish_load(cache, load_official_key());
+                let _ = finish_load(cache, load_official_key(international));
             })
             .map(|_| ())
     })
@@ -452,8 +480,8 @@ fn decode_with_key(value: &mut Value, key: &OfficialKey) -> Result<(), String> {
     Ok(())
 }
 
-fn invalidate_key(key: &Arc<OfficialKey>) {
-    let (lock, _) = &*KEY_STATE;
+fn invalidate_key(international: bool, key: &Arc<OfficialKey>) {
+    let (lock, _) = key_state(international);
     if let Ok(mut state) = lock.lock() {
         if state
             .key
@@ -465,16 +493,20 @@ fn invalidate_key(key: &Arc<OfficialKey>) {
             state.failure = Some((Instant::now(), KEY_MISMATCH.into()));
         }
     }
-    let _ = cached_key();
+    let _ = cached_key(international);
 }
 
 pub(crate) fn decode_session(value: &Value) -> Result<Value, String> {
+    decode_for_edition(value, false)
+}
+
+pub(crate) fn decode_for_edition(value: &Value, international: bool) -> Result<Value, String> {
     let mut decoded = value.clone();
     if contains_encrypted_wrapper(value) {
-        let key = cached_key()?;
+        let key = cached_key(international)?;
         if let Err(error) = decode_with_key(&mut decoded, &key) {
             if error == KEY_MISMATCH {
-                invalidate_key(&key);
+                invalidate_key(international, &key);
             }
             return Err(error);
         }
@@ -542,7 +574,11 @@ fn encode_domestic_session(
 }
 
 pub(crate) fn encode_session(value: &Value, template: Option<&Value>) -> Result<Value, String> {
-    encode_domestic_session(value, template, cached_key()?.as_ref())
+    encode_domestic_session(value, template, cached_key(false)?.as_ref())
+}
+
+pub(crate) fn encode_for_edition(value: &Value, international: bool) -> Result<Value, String> {
+    encode_with_key(value, cached_key(international)?.as_ref())
 }
 
 #[cfg(test)]

@@ -287,6 +287,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         codebuddy_auto_refresh_minutes: user_config.codebuddy_auto_refresh_minutes,
         codebuddy_cn_auto_refresh_minutes: user_config.codebuddy_cn_auto_refresh_minutes,
         workbuddy_auto_refresh_minutes: user_config.workbuddy_auto_refresh_minutes,
+        workbuddy_ai_auto_refresh_minutes: user_config.workbuddy_ai_auto_refresh_minutes,
         qoder_auto_refresh_minutes: user_config.qoder_auto_refresh_minutes,
         zcode_auto_refresh_minutes: user_config.zcode_auto_refresh_minutes,
         trae_auto_refresh_minutes: user_config.trae_auto_refresh_minutes,
@@ -386,6 +387,10 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
             &user_config.workbuddy_app_path,
         ),
         workbuddy_share_sessions_on_switch: user_config.workbuddy_share_sessions_on_switch,
+        workbuddy_ai_app_path: modules::process::normalize_windows_user_facing_path(
+            &user_config.workbuddy_ai_app_path,
+        ),
+        workbuddy_ai_share_sessions_on_switch: user_config.workbuddy_ai_share_sessions_on_switch,
         opencode_sync_on_switch: user_config.opencode_sync_on_switch,
         opencode_auth_overwrite_on_switch: user_config.opencode_auth_overwrite_on_switch,
         ghcp_opencode_sync_on_switch: user_config.ghcp_opencode_sync_on_switch,
@@ -458,6 +463,8 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         trae_solo_cn_quota_alert_threshold: user_config.trae_solo_cn_quota_alert_threshold,
         workbuddy_quota_alert_enabled: user_config.workbuddy_quota_alert_enabled,
         workbuddy_quota_alert_threshold: user_config.workbuddy_quota_alert_threshold,
+        workbuddy_ai_quota_alert_enabled: user_config.workbuddy_ai_quota_alert_enabled,
+        workbuddy_ai_quota_alert_threshold: user_config.workbuddy_ai_quota_alert_threshold,
     };
 
     modules::logger::log_info(&format!(

@@ -16,6 +16,7 @@ pub enum PlatformId {
     Codebuddy,
     CodebuddyCn,
     Workbuddy,
+    WorkbuddyAi,
     Qoder,
     Zed,
     Zcode,
@@ -38,6 +39,7 @@ impl PlatformId {
         Self::Codebuddy,
         Self::CodebuddyCn,
         Self::Workbuddy,
+        Self::WorkbuddyAi,
         Self::Qoder,
         Self::Zed,
         Self::Zcode,
@@ -60,6 +62,7 @@ impl PlatformId {
             Self::Codebuddy => "codebuddy",
             Self::CodebuddyCn => "codebuddy-cn",
             Self::Workbuddy => "workbuddy",
+            Self::WorkbuddyAi => "workbuddy-ai",
             Self::Qoder => "qoder",
             Self::Zed => "zed",
             Self::Zcode => "zcode",
@@ -93,6 +96,7 @@ impl PlatformId {
             Self::Codebuddy => "codebuddy_accounts.json",
             Self::CodebuddyCn => "codebuddy_cn_accounts.json",
             Self::Workbuddy => "workbuddy_accounts.json",
+            Self::WorkbuddyAi => "workbuddy_ai_accounts",
             Self::Qoder => "qoder_accounts.json",
             Self::Zed => "zed_accounts.json",
             Self::Zcode => "zcode_accounts.json",
@@ -128,6 +132,7 @@ impl FromStr for PlatformId {
             "codebuddy" | "cb" => Ok(Self::Codebuddy),
             "codebuddy-cn" | "cbcn" => Ok(Self::CodebuddyCn),
             "workbuddy" | "wb" => Ok(Self::Workbuddy),
+            "workbuddy-ai" | "workbuddy_ai" | "wb-ai" => Ok(Self::WorkbuddyAi),
             "qoder" => Ok(Self::Qoder),
             "zed" => Ok(Self::Zed),
             "zcode" => Ok(Self::Zcode),
@@ -247,7 +252,8 @@ mod tests {
 
     #[test]
     fn parses_all_18_platforms_and_aliases() {
-        assert_eq!(PlatformId::ALL.len(), 18);
+        assert_eq!(PlatformId::ALL.len(), 19);
+        assert_eq!(PlatformId::from_str("wb-ai").unwrap(), PlatformId::WorkbuddyAi);
         for p in PlatformId::ALL {
             assert_eq!(PlatformId::from_str(p.as_str()).unwrap(), *p);
         }

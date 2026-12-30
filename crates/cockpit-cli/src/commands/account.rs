@@ -244,6 +244,10 @@ pub fn list_platform_accounts(platform: PlatformId) -> Result<Vec<NormalizedAcco
             .into_iter()
             .filter_map(|a| serde_json::to_value(a).ok())
             .collect(),
+        PlatformId::WorkbuddyAi => cockpit_core::modules::workbuddy_ai_account::list()?
+            .into_iter()
+            .filter_map(|a| serde_json::to_value(a).ok())
+            .collect(),
         PlatformId::Qoder => qoder_account::list_accounts()
             .into_iter()
             .filter_map(|a| serde_json::to_value(a).ok())
@@ -388,6 +392,26 @@ async fn refresh_one(platform: PlatformId, account_id: &str) -> Result<Value, St
             let acc = workbuddy_account::refresh_account_token(account_id).await?;
             serde_json::to_value(acc).map_err(|e| e.to_string())
         }
+        PlatformId::WorkbuddyAi => {
+            let _guard = cockpit_core::modules::workbuddy_ai_account::RefreshGuard::acquire(account_id)?;
+            let previous = cockpit_core::modules::workbuddy_ai_account::load(account_id)?;
+            let session = previous
+                .auth_raw
+                .as_ref()
+                .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
+            let renewed = cockpit_core::modules::workbuddy_ai_oauth::renew_auth(session).await?;
+            let saved = cockpit_core::modules::workbuddy_ai_account::store_refreshed_session(&previous, renewed)?;
+            let usage = cockpit_core::modules::workbuddy_ai_oauth::credit_usage(
+                saved.auth_raw.as_ref().ok_or("WORKBUDDY_AI_MISSING_SESSION")?,
+            )
+            .await;
+            let updated = cockpit_core::modules::workbuddy_ai_account::update_quota(
+                &saved.id,
+                &saved.access_token,
+                usage,
+            )?;
+            serde_json::to_value(updated).map_err(|e| e.to_string())
+        }
         PlatformId::Qoder => Err("Qoder single-account refresh uses token refresh API via GUI/Phase 4".to_string()),
         PlatformId::Zed => {
             let acc = zed_account::refresh_account(account_id).await?;
@@ -469,6 +493,16 @@ async fn refresh_all(platform: PlatformId) -> Result<Value, String> {
             .into_iter()
             .filter(|(_, r)| r.is_ok())
             .count(),
+        PlatformId::WorkbuddyAi => {
+            let accounts = cockpit_core::modules::workbuddy_ai_account::list()?;
+            let mut ok = 0usize;
+            for acc in accounts {
+                if refresh_one(PlatformId::WorkbuddyAi, &acc.id).await.is_ok() {
+                    ok += 1;
+                }
+            }
+            ok
+        }
         PlatformId::Qoder => cockpit_core::modules::qoder_oauth::refresh_all_accounts_from_openapi()
             .await?
             .max(0) as usize,
@@ -508,6 +542,7 @@ fn delete_ids(platform: PlatformId, ids: &[String]) -> Result<(), String> {
         PlatformId::Codebuddy => codebuddy_account::remove_accounts(ids),
         PlatformId::CodebuddyCn => codebuddy_cn_account::remove_accounts(ids),
         PlatformId::Workbuddy => workbuddy_account::remove_accounts(ids),
+        PlatformId::WorkbuddyAi => cockpit_core::modules::workbuddy_ai_account::delete(ids.to_vec()),
         PlatformId::Qoder => qoder_account::remove_accounts(ids),
         PlatformId::Zed => zed_account::remove_accounts(ids),
         PlatformId::Zcode => zcode_account::remove_accounts(ids),
@@ -531,6 +566,9 @@ fn set_tags(platform: PlatformId, id: &str, tags: Vec<String>) -> Result<(), Str
         PlatformId::Codebuddy => codebuddy_account::update_account_tags(id, tags).map(|_| ()),
         PlatformId::CodebuddyCn => codebuddy_cn_account::update_account_tags(id, tags).map(|_| ()),
         PlatformId::Workbuddy => workbuddy_account::update_account_tags(id, tags).map(|_| ()),
+        PlatformId::WorkbuddyAi => {
+            cockpit_core::modules::workbuddy_ai_account::update_tags(id, tags).map(|_| ())
+        }
         PlatformId::Qoder => qoder_account::update_account_tags(id, tags).map(|_| ()),
         PlatformId::Zed => zed_account::update_account_tags(id, tags).map(|_| ()),
         PlatformId::Zcode => zcode_account::update_account_tags(id, tags).map(|_| ()),
@@ -562,6 +600,7 @@ fn export_json(platform: PlatformId, ids: &[String]) -> Result<String, String> {
         PlatformId::Codebuddy => codebuddy_account::export_accounts(ids),
         PlatformId::CodebuddyCn => codebuddy_cn_account::export_accounts(ids),
         PlatformId::Workbuddy => workbuddy_account::export_accounts(ids),
+        PlatformId::WorkbuddyAi => cockpit_core::modules::workbuddy_ai_account::export_accounts(ids),
         PlatformId::Qoder => qoder_account::export_accounts(ids),
         PlatformId::Zed => zed_account::export_accounts(ids),
         PlatformId::Zcode => zcode_account::export_accounts(ids),
@@ -593,6 +632,7 @@ async fn import_json(platform: PlatformId, content: &str) -> Result<Value, Strin
         PlatformId::Codebuddy => codebuddy_account::import_from_json(content)?.len(),
         PlatformId::CodebuddyCn => codebuddy_cn_account::import_from_json(content)?.len(),
         PlatformId::Workbuddy => workbuddy_account::import_from_json(content)?.len(),
+        PlatformId::WorkbuddyAi => cockpit_core::modules::workbuddy_ai_account::import_json(content)?.len(),
         PlatformId::Qoder => qoder_account::import_from_json(content)?.len(),
         PlatformId::Zed => zed_account::import_from_json(content)?.len(),
         PlatformId::Zcode => zcode_account::import_from_json(content)?.len(),
@@ -666,6 +706,13 @@ async fn switch_account(platform: PlatformId, id: &str) -> Result<Value, String>
                 "platform": platform.as_str(),
                 "switched_to": id,
                 "note": "Active account pointer updated in provider_current_accounts.json"
+            }))
+        }
+        PlatformId::WorkbuddyAi => {
+            cockpit_core::modules::workbuddy_ai_account::switch(id)?;
+            Ok(json!({
+                "platform": platform.as_str(),
+                "switched_to": id,
             }))
         }
     }
@@ -1222,6 +1269,9 @@ async fn oauth_start(platform: PlatformId) -> Result<Value, String> {
         PlatformId::Codebuddy => serde_json::to_value(codebuddy_oauth::start_login().await?),
         PlatformId::CodebuddyCn => serde_json::to_value(codebuddy_cn_oauth::start_login().await?),
         PlatformId::Workbuddy => serde_json::to_value(workbuddy_oauth::start_login().await?),
+        PlatformId::WorkbuddyAi => {
+            serde_json::to_value(cockpit_core::modules::workbuddy_ai_oauth::start().await?)
+        }
         PlatformId::Qoder => serde_json::to_value(qoder_oauth::start_login().await?),
         PlatformId::Zed => serde_json::to_value(zed_oauth::start_login().await?),
         PlatformId::Trae
@@ -1279,6 +1329,10 @@ async fn oauth_complete(platform: PlatformId, login_id: &str) -> Result<Value, S
             let payload = workbuddy_oauth::complete_login(login_id).await?;
             serde_json::to_value(workbuddy_account::upsert_account(payload)?)
         }
+        PlatformId::WorkbuddyAi => {
+            let session = cockpit_core::modules::workbuddy_ai_oauth::complete(login_id).await?;
+            serde_json::to_value(cockpit_core::modules::workbuddy_ai_account::store_session(session)?)
+        }
         PlatformId::Qoder => serde_json::to_value(qoder_oauth::complete_login(login_id).await?),
         PlatformId::Zed => serde_json::to_value(zed_oauth::complete_login(login_id).await?),
         PlatformId::Trae
@@ -1313,6 +1367,7 @@ fn oauth_cancel(platform: PlatformId, login_id: Option<&str>) -> Result<(), Stri
         PlatformId::Codebuddy => codebuddy_oauth::cancel_login(login_id),
         PlatformId::CodebuddyCn => codebuddy_cn_oauth::cancel_login(login_id),
         PlatformId::Workbuddy => workbuddy_oauth::cancel_login(login_id),
+        PlatformId::WorkbuddyAi => cockpit_core::modules::workbuddy_ai_oauth::cancel(login_id),
         PlatformId::Qoder => qoder_oauth::cancel_login(login_id),
         PlatformId::Zed => zed_oauth::cancel_login(login_id),
         PlatformId::Trae
@@ -1418,6 +1473,20 @@ async fn run_checkin(
                     acc.domain.as_deref(),
                 )
                 .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+        }
+        PlatformId::WorkbuddyAi => {
+            let acc = cockpit_core::modules::workbuddy_ai_account::load(account_id)?;
+            let session = acc
+                .auth_raw
+                .as_ref()
+                .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
+            if claim {
+                let res = cockpit_core::modules::workbuddy_ai_oauth::perform_checkin(session).await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            } else {
+                let res = cockpit_core::modules::workbuddy_ai_oauth::get_checkin_status(session).await?;
                 serde_json::to_value(res).map_err(|e| e.to_string())
             }
         }

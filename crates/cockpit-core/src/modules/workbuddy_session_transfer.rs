@@ -202,6 +202,50 @@ pub fn merge_sessions_into_target(
     Ok(report)
 }
 
+/// Returns the default WorkBuddy AI (international) config directory (`~/.workbuddy-ai`).
+pub fn get_default_workbuddy_ai_config_dir() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
+    Ok(home.join(".workbuddy-ai"))
+}
+
+/// Discovers and remaps local WorkBuddy AI sessions into `target` before switching login.
+pub fn prepare_ai_account_switch(
+    runtime_dir: &Path,
+    target: &WorkbuddyAccount,
+) -> Result<WorkbuddySessionTransferReport, String> {
+    let mut report = WorkbuddySessionTransferReport::default();
+    let target_uid = target
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("目标 WorkBuddy AI 账号缺少 UID，无法共享本地会话")?;
+    let mut candidates = read_extra_session_sources(runtime_dir);
+    for uid in discover_active_source_uids(runtime_dir) {
+        if !candidates.iter().any(|existing| existing == &uid) {
+            candidates.push(uid);
+        }
+    }
+    for source_uid in &candidates {
+        if source_uid == target_uid {
+            continue;
+        }
+        let next = remap_workbuddy_database_user_id(
+            &runtime_dir.join("workbuddy.db"),
+            source_uid,
+            target_uid,
+            &crate::modules::backup_storage::behavior_backup_dir(
+                "workbuddy_ai",
+                &crate::modules::backup_storage::scope_for_path(runtime_dir),
+                &operation_id(),
+            )?
+            .join("database"),
+        )?;
+        report.updated_session_rows += next;
+    }
+    Ok(report)
+}
+
 /// 在写入目标账号认证前合并多候选来源账号的本地会话：
 /// 当前认证 / 登出前认证 / 官方 `.bak` 备份 / 显式来源清单 / DB 自动发现 / 显式参数。
 pub fn prepare_account_switch(

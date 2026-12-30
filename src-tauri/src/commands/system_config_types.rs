@@ -117,6 +117,8 @@ pub struct GeneralConfig {
     pub codebuddy_cn_auto_refresh_minutes: i32,
     /// WorkBuddy 自动刷新间隔（分钟），-1 表示禁用
     pub workbuddy_auto_refresh_minutes: i32,
+    /// WorkBuddy AI 自动刷新间隔（分钟），-1 表示禁用
+    pub workbuddy_ai_auto_refresh_minutes: i32,
     /// Qoder 自动刷新间隔（分钟），-1 表示禁用
     pub qoder_auto_refresh_minutes: i32,
     /// ZCode 自动刷新间隔（分钟），-1 表示禁用
@@ -220,6 +222,10 @@ pub struct GeneralConfig {
     pub workbuddy_app_path: String,
     /// 切换 WorkBuddy 账号时是否在本机账号间合并本地会话
     pub workbuddy_share_sessions_on_switch: bool,
+    /// WorkBuddy AI 启动路径（为空则使用默认路径）
+    pub workbuddy_ai_app_path: String,
+    /// 切换 WorkBuddy AI 账号时是否在本机账号间合并本地会话
+    pub workbuddy_ai_share_sessions_on_switch: bool,
     /// 切换 Codex 时是否自动重启 OpenCode
     pub opencode_sync_on_switch: bool,
     /// 切换 Codex 时是否覆盖 OpenCode 登录信息
@@ -351,6 +357,10 @@ pub struct GeneralConfig {
     pub workbuddy_quota_alert_enabled: bool,
     /// WorkBuddy 配额预警阈值（百分比）
     pub workbuddy_quota_alert_threshold: i32,
+    /// 是否启用 WorkBuddy AI 配额预警通知
+    pub workbuddy_ai_quota_alert_enabled: bool,
+    /// WorkBuddy AI 配额预警阈值（百分比）
+    pub workbuddy_ai_quota_alert_threshold: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1158,6 +1168,7 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "codebuddy_auto_refresh_minutes"
             | "codebuddy_cn_auto_refresh_minutes"
             | "workbuddy_auto_refresh_minutes"
+            | "workbuddy_ai_auto_refresh_minutes"
             | "qoder_auto_refresh_minutes"
             | "zcode_auto_refresh_minutes"
             | "trae_auto_refresh_minutes"
@@ -1216,6 +1227,8 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "trae_solo_cn_app_scan_roots"
             | "workbuddy_app_path"
             | "workbuddy_share_sessions_on_switch"
+            | "workbuddy_ai_app_path"
+            | "workbuddy_ai_share_sessions_on_switch"
             | "opencode_sync_on_switch"
             | "opencode_auth_overwrite_on_switch"
             | "ghcp_opencode_sync_on_switch"
@@ -1285,6 +1298,8 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "trae_solo_cn_quota_alert_threshold"
             | "workbuddy_quota_alert_enabled"
             | "workbuddy_quota_alert_threshold"
+            | "workbuddy_ai_quota_alert_enabled"
+            | "workbuddy_ai_quota_alert_threshold"
     )
 }
 
@@ -1395,6 +1410,7 @@ fn apply_general_config_updates(
     trim_string_field!("trae_cn_app_scan_roots", trae_cn_app_scan_roots);
     trim_string_field!("trae_solo_cn_app_scan_roots", trae_solo_cn_app_scan_roots);
     normalize_app_path_field!("workbuddy_app_path", workbuddy_app_path);
+    normalize_app_path_field!("workbuddy_ai_app_path", workbuddy_ai_app_path);
 
     if updates.contains_key("auto_switch_scope_mode") {
         let normalized = next.auto_switch_scope_mode.trim();

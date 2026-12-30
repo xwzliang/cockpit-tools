@@ -149,6 +149,9 @@ pub struct UserConfig {
     /// WorkBuddy 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_workbuddy_auto_refresh")]
     pub workbuddy_auto_refresh_minutes: i32,
+    /// WorkBuddy AI 自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_workbuddy_ai_auto_refresh")]
+    pub workbuddy_ai_auto_refresh_minutes: i32,
     /// Qoder 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_qoder_auto_refresh")]
     pub qoder_auto_refresh_minutes: i32,
@@ -373,6 +376,12 @@ pub struct UserConfig {
     /// 切换 WorkBuddy 账号时是否在本机账号间合并本地会话
     #[serde(default = "default_workbuddy_share_sessions_on_switch")]
     pub workbuddy_share_sessions_on_switch: bool,
+    /// WorkBuddy AI 启动路径（为空则使用默认路径）
+    #[serde(default = "default_workbuddy_ai_app_path")]
+    pub workbuddy_ai_app_path: String,
+    /// 切换 WorkBuddy AI 账号时是否在本机账号间合并本地会话
+    #[serde(default = "default_workbuddy_ai_share_sessions_on_switch")]
+    pub workbuddy_ai_share_sessions_on_switch: bool,
     /// 切换 Codex 时是否自动重启 OpenCode
     #[serde(default = "default_opencode_sync_on_switch")]
     pub opencode_sync_on_switch: bool,
@@ -579,6 +588,12 @@ pub struct UserConfig {
     /// WorkBuddy 配额预警阈值（百分比）
     #[serde(default = "default_workbuddy_quota_alert_threshold")]
     pub workbuddy_quota_alert_threshold: i32,
+    /// 是否启用 WorkBuddy AI 配额预警通知
+    #[serde(default = "default_workbuddy_ai_quota_alert_enabled")]
+    pub workbuddy_ai_quota_alert_enabled: bool,
+    /// WorkBuddy AI 配额预警阈值（百分比）
+    #[serde(default = "default_workbuddy_ai_quota_alert_threshold")]
+    pub workbuddy_ai_quota_alert_threshold: i32,
 }
 
 /// 窗口关闭行为
@@ -770,6 +785,9 @@ fn default_codebuddy_cn_auto_refresh() -> i32 {
 fn default_workbuddy_auto_refresh() -> i32 {
     10
 }
+fn default_workbuddy_ai_auto_refresh() -> i32 {
+    10
+}
 fn default_qoder_auto_refresh() -> i32 {
     10
 }
@@ -844,6 +862,7 @@ pub fn normalize_startup_page(value: &str) -> String {
         "trae-cn",
         "trae-solo-cn",
         "workbuddy",
+        "workbuddy-ai",
         "zed",
         "instances",
         "wakeup",
@@ -998,6 +1017,12 @@ fn default_workbuddy_app_path() -> String {
     String::new()
 }
 fn default_workbuddy_share_sessions_on_switch() -> bool {
+    true
+}
+fn default_workbuddy_ai_app_path() -> String {
+    String::new()
+}
+fn default_workbuddy_ai_share_sessions_on_switch() -> bool {
     true
 }
 fn default_opencode_sync_on_switch() -> bool {
@@ -1198,6 +1223,12 @@ fn default_workbuddy_quota_alert_enabled() -> bool {
 fn default_workbuddy_quota_alert_threshold() -> i32 {
     20
 }
+fn default_workbuddy_ai_quota_alert_enabled() -> bool {
+    false
+}
+fn default_workbuddy_ai_quota_alert_threshold() -> i32 {
+    20
+}
 
 impl Default for UserConfig {
     fn default() -> Self {
@@ -1239,6 +1270,7 @@ impl Default for UserConfig {
             codebuddy_auto_refresh_minutes: default_codebuddy_auto_refresh(),
             codebuddy_cn_auto_refresh_minutes: default_codebuddy_cn_auto_refresh(),
             workbuddy_auto_refresh_minutes: default_workbuddy_auto_refresh(),
+            workbuddy_ai_auto_refresh_minutes: default_workbuddy_ai_auto_refresh(),
             qoder_auto_refresh_minutes: default_qoder_auto_refresh(),
             zcode_auto_refresh_minutes: default_zcode_auto_refresh(),
             trae_auto_refresh_minutes: default_trae_auto_refresh(),
@@ -1320,6 +1352,8 @@ impl Default for UserConfig {
             trae_solo_cn_app_scan_roots: default_trae_app_scan_roots(),
             workbuddy_app_path: default_workbuddy_app_path(),
             workbuddy_share_sessions_on_switch: default_workbuddy_share_sessions_on_switch(),
+            workbuddy_ai_app_path: default_workbuddy_ai_app_path(),
+            workbuddy_ai_share_sessions_on_switch: default_workbuddy_ai_share_sessions_on_switch(),
             opencode_sync_on_switch: default_opencode_sync_on_switch(),
             opencode_auth_overwrite_on_switch: default_opencode_auth_overwrite_on_switch(),
             ghcp_opencode_sync_on_switch: default_ghcp_opencode_sync_on_switch(),
@@ -1398,6 +1432,8 @@ impl Default for UserConfig {
             trae_solo_cn_quota_alert_threshold: default_trae_quota_alert_threshold(),
             workbuddy_quota_alert_enabled: default_workbuddy_quota_alert_enabled(),
             workbuddy_quota_alert_threshold: default_workbuddy_quota_alert_threshold(),
+            workbuddy_ai_quota_alert_enabled: default_workbuddy_ai_quota_alert_enabled(),
+            workbuddy_ai_quota_alert_threshold: default_workbuddy_ai_quota_alert_threshold(),
         }
     }
 }

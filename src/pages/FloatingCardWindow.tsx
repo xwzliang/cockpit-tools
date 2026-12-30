@@ -226,6 +226,8 @@ function resolveInstanceStoreApi(platformId: PlatformId): FloatingCardInstanceSt
       return useTraeSoloCnInstanceStore.getState();
     case 'workbuddy':
       return useWorkbuddyInstanceStore.getState();
+    case 'workbuddy_ai':
+      return null;
     case 'zcode':
       return useZcodeInstanceStore.getState();
     case 'zed':

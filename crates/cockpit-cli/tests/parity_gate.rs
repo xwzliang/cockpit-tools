@@ -99,6 +99,7 @@ fn is_mapped_group(group: &str) -> bool {
             | "windsurf"
             | "windsurf_instance"
             | "workbuddy"
+            | "workbuddy_ai"
             | "workbuddy_instance"
             | "zcode"
             | "zcode_instance"
@@ -172,7 +173,7 @@ fn user_config_registry_covers_every_struct_field_exactly() {
 
 #[test]
 fn platform_and_instance_registries_have_exact_counts() {
-    assert_eq!(cockpit_cli::platform::PlatformId::ALL.len(), 18);
+    assert_eq!(cockpit_cli::platform::PlatformId::ALL.len(), 19);
     assert_eq!(cockpit_cli::platform::InstancePlatformId::ALL.len(), 15);
 }
 

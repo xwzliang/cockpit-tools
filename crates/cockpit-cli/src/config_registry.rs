@@ -67,6 +67,7 @@ pub const USER_CONFIG_SPECS: &[ConfigSpec] = &[
     ConfigSpec { key: "refresh.codebuddy", field: "codebuddy_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "refresh.codebuddy_cn", field: "codebuddy_cn_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "refresh.workbuddy", field: "workbuddy_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
+    ConfigSpec { key: "refresh.workbuddy_ai", field: "workbuddy_ai_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "refresh.qoder", field: "qoder_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "refresh.zcode", field: "zcode_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "refresh.trae", field: "trae_auto_refresh_minutes", section: "refresh", kind: ConfigKind::I32, secret: false },
@@ -146,6 +147,8 @@ pub const USER_CONFIG_SPECS: &[ConfigSpec] = &[
     ConfigSpec { key: "paths.trae_solo_cn.scan_roots", field: "trae_solo_cn_app_scan_roots", section: "paths", kind: ConfigKind::String, secret: false },
     ConfigSpec { key: "paths.workbuddy", field: "workbuddy_app_path", section: "paths", kind: ConfigKind::String, secret: false },
     ConfigSpec { key: "workbuddy.share_sessions_on_switch", field: "workbuddy_share_sessions_on_switch", section: "workbuddy", kind: ConfigKind::Bool, secret: false },
+    ConfigSpec { key: "paths.workbuddy_ai", field: "workbuddy_ai_app_path", section: "paths", kind: ConfigKind::String, secret: false },
+    ConfigSpec { key: "workbuddy_ai.share_sessions_on_switch", field: "workbuddy_ai_share_sessions_on_switch", section: "workbuddy_ai", kind: ConfigKind::Bool, secret: false },
     ConfigSpec { key: "codex.opencode.sync_on_switch", field: "opencode_sync_on_switch", section: "codex", kind: ConfigKind::Bool, secret: false },
     ConfigSpec { key: "codex.opencode.auth_overwrite_on_switch", field: "opencode_auth_overwrite_on_switch", section: "codex", kind: ConfigKind::Bool, secret: false },
     ConfigSpec { key: "github_copilot.opencode.sync_on_switch", field: "ghcp_opencode_sync_on_switch", section: "github_copilot", kind: ConfigKind::Bool, secret: false },
@@ -217,6 +220,8 @@ pub const USER_CONFIG_SPECS: &[ConfigSpec] = &[
     ConfigSpec { key: "alert.trae_solo_cn.threshold", field: "trae_solo_cn_quota_alert_threshold", section: "alert", kind: ConfigKind::I32, secret: false },
     ConfigSpec { key: "alert.workbuddy.enabled", field: "workbuddy_quota_alert_enabled", section: "alert", kind: ConfigKind::Bool, secret: false },
     ConfigSpec { key: "alert.workbuddy.threshold", field: "workbuddy_quota_alert_threshold", section: "alert", kind: ConfigKind::I32, secret: false },
+    ConfigSpec { key: "alert.workbuddy_ai.enabled", field: "workbuddy_ai_quota_alert_enabled", section: "alert", kind: ConfigKind::Bool, secret: false },
+    ConfigSpec { key: "alert.workbuddy_ai.threshold", field: "workbuddy_ai_quota_alert_threshold", section: "alert", kind: ConfigKind::I32, secret: false },
 ];
 
 pub fn lookup(raw_key: &str) -> Option<&'static ConfigSpec> {
@@ -401,7 +406,7 @@ mod tests {
         let extra: Vec<_> = registered.difference(&actual).collect();
         assert!(missing.is_empty(), "Missing fields in config_registry: {missing:?}");
         assert!(extra.is_empty(), "Extra fields in config_registry: {extra:?}");
-        assert_eq!(USER_CONFIG_SPECS.len(), 186);
+        assert_eq!(USER_CONFIG_SPECS.len(), 191);
     }
 
     #[test]
