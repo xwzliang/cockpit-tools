@@ -270,12 +270,8 @@ fn load_official_key(international: bool) -> Result<OfficialKey, String> {
     run_key_command(command, KEY_TIMEOUT)
 }
 
-fn run_key_command(command: Command, timeout: Duration) -> Result<OfficialKey, String> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| INVALID)?;
+fn run_key_command(mut command: Command, timeout: Duration) -> Result<OfficialKey, String> {
+    use std::io::{BufRead, BufReader, Read};
     let program = std::path::PathBuf::from(command.get_program());
     let process_failed = || {
         format!(
@@ -283,34 +279,46 @@ fn run_key_command(command: Command, timeout: Duration) -> Result<OfficialKey, S
             program.display()
         )
     };
-    let mut output = runtime.block_on(async {
-        let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true);
-        let mut child = command.spawn().map_err(|_| process_failed())?;
-        let stdout = child.stdout.take().ok_or(INVALID)?;
-        tokio::time::timeout(timeout, async {
-            let read = async {
-                let mut output = Vec::new();
-                BufReader::new(stdout.take(65))
-                    .read_until(b'\n', &mut output)
-                    .await?;
+    let mut child = command.spawn().map_err(|_| process_failed())?;
+    let stdout = child.stdout.take().ok_or(INVALID)?;
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let res = BufReader::new(stdout.take(65))
+            .read_until(b'\n', &mut output)
+            .map(|_| {
                 if output.last() == Some(&b'\n') {
                     output.pop();
                 }
-                Ok::<_, std::io::Error>(output)
-            };
-            let (status, output) = tokio::try_join!(child.wait(), read).map_err(|_| INVALID)?;
-            if status.code() == Some(BINDING_UNAVAILABLE_EXIT_CODE) {
-                return Err(KEY_BINDING_UNAVAILABLE.to_string());
+                output
+            });
+        let _ = tx.send(res);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|_| INVALID.to_string())? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(KEY_TIMEOUT_MESSAGE.to_string());
             }
-            if !status.success() {
-                return Err(process_failed());
-            }
-            Ok(output)
-        })
-        .await
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut output = rx
+        .recv_timeout(remaining.max(Duration::from_millis(50)))
         .map_err(|_| KEY_TIMEOUT_MESSAGE.to_string())?
-    })?;
+        .map_err(|_| INVALID.to_string())?;
+    if status.code() == Some(BINDING_UNAVAILABLE_EXIT_CODE) {
+        output.fill(0);
+        return Err(KEY_BINDING_UNAVAILABLE.to_string());
+    }
+    if !status.success() {
+        output.fill(0);
+        return Err(process_failed());
+    }
     let result = (|| {
         if output.len() != 44 {
             return Err(INVALID.to_string());
@@ -655,5 +663,19 @@ mod tests {
         assert_eq!(resolved, v2.join("WorkBuddy-app.exe"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_key_command_does_not_panic_inside_tokio_runtime() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let err = match run_key_command(cmd, Duration::from_secs(2)) {
+            Ok(_) => panic!("exit 3 must return unavailable error"),
+            Err(err) => err,
+        };
+        assert_eq!(err, KEY_BINDING_UNAVAILABLE);
     }
 }

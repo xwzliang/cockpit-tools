@@ -179,14 +179,25 @@ fn store_session_inner(
     account.token_type = payload.token_type;
     account.expires_at = payload.expires_at;
     account.domain = payload.domain;
+    account.plan_type = payload.profile_raw.as_ref().and_then(|raw| {
+        raw["editionType"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    });
     account.auth_raw = payload.auth_raw;
     account.profile_raw = payload.profile_raw;
+    account.status = payload.status;
     if let Some(previous) = previous {
         account.tags = previous.tags;
-        account.plan_type = previous.plan_type;
+        if account.plan_type.is_none() {
+            account.plan_type = previous.plan_type;
+        }
         account.quota_raw = previous.quota_raw;
         account.usage_raw = previous.usage_raw;
         account.usage_updated_at = previous.usage_updated_at;
+        account.quota_query_last_error = previous.quota_query_last_error;
+        account.quota_query_last_error_at = previous.quota_query_last_error_at;
         account.last_checkin_time = previous.last_checkin_time;
         account.checkin_streak = previous.checkin_streak;
         account.checkin_rewards = previous.checkin_rewards;
@@ -305,10 +316,16 @@ pub fn import_json(content: &str) -> Result<Vec<WorkbuddyAccount>, String> {
     Ok(accounts)
 }
 
+fn uses_instance_auth(path: &Path) -> bool {
+    path.exists()
+        || path.with_extension("info.migrated").exists()
+        || workbuddy_account::workbuddy_logout_marker_path(path).exists()
+}
+
 fn auth_path() -> Result<PathBuf, String> {
     let root = super::workbuddy_session_transfer::get_default_workbuddy_ai_config_dir()?;
     let local = root.join("auth").join(AUTH_FILE_NAME);
-    if local.exists() {
+    if uses_instance_auth(&local) {
         return Ok(local);
     }
     let shared = workbuddy_account::get_workbuddy_shared_auth_dir()
@@ -476,6 +493,45 @@ fn launch(executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn stop(executable: &Path) -> Result<(), String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
+    );
+    for (pid, process) in system.processes() {
+        if process.exe() == Some(executable)
+            && !process.cmd().iter().skip(1).any(|arg| {
+                let arg = arg.to_string_lossy();
+                arg.ends_with("/daemon-app-server-entry.js")
+                    || arg.contains("/app.asar.unpacked/cli/bin/")
+            })
+            && !process
+                .cmd()
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--type="))
+        {
+            super::process::close_pid(pid.as_u32(), 10)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn stop(executable: &Path) -> Result<(), String> {
+    super::process::close_processes_by_exact_exe_paths(&[executable.to_path_buf()], 10).map(|_| ())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn stop(_executable: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn switch(id: &str) -> Result<(), String> {
     let _switch = SWITCH
         .try_lock()
@@ -486,6 +542,14 @@ pub fn switch(id: &str) -> Result<(), String> {
         .as_ref()
         .ok_or("WORKBUDDY_AI_MISSING_SESSION")?
         .clone();
+    let executable = resolve_executable().ok();
+    if let Some(ref exe) = executable {
+        if let Err(err) = stop(exe) {
+            super::logger::log_warn(&format!(
+                "[WorkBuddy AI] Could not stop running client before switch: {err}"
+            ));
+        }
+    }
     let path = auth_path()?;
     let old = read_optional(&path)?;
     let encrypt = if let Some(raw) = old.as_deref() {
@@ -506,8 +570,16 @@ pub fn switch(id: &str) -> Result<(), String> {
     let content = serde_json::to_string_pretty(&written).map_err(|error| error.to_string())?;
 
     if super::config::get_user_config().workbuddy_ai_share_sessions_on_switch {
-        if let Ok(runtime_dir) = super::workbuddy_session_transfer::get_default_workbuddy_ai_config_dir() {
-            let _ = super::workbuddy_session_transfer::prepare_ai_account_switch(&runtime_dir, &account);
+        if let Ok(runtime_dir) =
+            super::workbuddy_session_transfer::get_default_workbuddy_ai_config_dir()
+        {
+            if let Err(err) =
+                super::workbuddy_session_transfer::prepare_ai_account_switch(&runtime_dir, &account)
+            {
+                super::logger::log_warn(&format!(
+                    "[WorkBuddy AI] Session merge failed during switch: {err}"
+                ));
+            }
         }
     }
 
@@ -520,8 +592,10 @@ pub fn switch(id: &str) -> Result<(), String> {
         let _ = fs::remove_file(&marker);
     }
     let _ = super::provider_current_state::set_current_account_id(PLATFORM, Some(id));
-    if let Ok(executable) = resolve_executable() {
-        let _ = launch(&executable);
+    if let Some(ref exe) = executable {
+        if let Err(err) = launch(exe) {
+            super::logger::log_warn(&format!("[WorkBuddy AI] Launch after switch failed: {err}"));
+        }
     }
     Ok(())
 }

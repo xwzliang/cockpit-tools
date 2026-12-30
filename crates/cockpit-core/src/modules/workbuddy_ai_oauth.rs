@@ -453,7 +453,7 @@ pub async fn credit_usage(session: &Value) -> Result<Value, String> {
         data(status, &body)?;
         return super::workbuddy_oauth::wrap_enterprise_usage_as_resource(&body);
     }
-    super::buddy_resource_api::fetch_international(&client, &format!("{ORIGIN}/v2"), headers).await
+    super::buddy_resource_api::fetch_international(&client, ORIGIN, headers).await
 }
 
 fn checkin_client() -> Result<Client, String> {

@@ -6,31 +6,62 @@ use crate::modules::{
     logger, workbuddy_ai_account, workbuddy_ai_oauth,
 };
 
-#[tauri::command]
-pub fn list_workbuddy_ai_accounts() -> Result<Vec<WorkbuddyAccount>, String> {
-    workbuddy_ai_account::list()
+async fn blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("WorkBuddy AI blocking task failed: {error}"))?
+}
+
+async fn refresh_quota_best_effort(account: WorkbuddyAccount) -> WorkbuddyAccount {
+    let Some(session) = account.auth_raw.clone() else {
+        return account;
+    };
+    let usage = workbuddy_ai_oauth::credit_usage(&session).await;
+    if let Err(ref error) = usage {
+        logger::log_warn(&format!(
+            "[WorkBuddy AI] Quota query failed: account_id={}, error={}",
+            account.id, error
+        ));
+    }
+    let id = account.id.clone();
+    let token = account.access_token.clone();
+    blocking(move || workbuddy_ai_account::update_quota(&id, &token, usage))
+        .await
+        .unwrap_or(account)
 }
 
 #[tauri::command]
-pub fn delete_workbuddy_ai_accounts(account_ids: Vec<String>) -> Result<(), String> {
-    workbuddy_ai_account::delete(account_ids)
+pub async fn list_workbuddy_ai_accounts() -> Result<Vec<WorkbuddyAccount>, String> {
+    blocking(workbuddy_ai_account::list).await
 }
 
 #[tauri::command]
-pub fn import_workbuddy_ai_from_json(json_content: String) -> Result<Vec<WorkbuddyAccount>, String> {
-    workbuddy_ai_account::import_json(&json_content)
+pub async fn delete_workbuddy_ai_accounts(account_ids: Vec<String>) -> Result<(), String> {
+    blocking(move || workbuddy_ai_account::delete(account_ids)).await
+}
+
+#[tauri::command]
+pub async fn import_workbuddy_ai_from_json(
+    json_content: String,
+) -> Result<Vec<WorkbuddyAccount>, String> {
+    blocking(move || workbuddy_ai_account::import_json(&json_content)).await
 }
 
 #[tauri::command]
 pub async fn import_workbuddy_ai_from_local(app: AppHandle) -> Result<Vec<WorkbuddyAccount>, String> {
-    let account = workbuddy_ai_account::import_local()?;
+    let account = blocking(workbuddy_ai_account::import_local).await?;
+    let updated = refresh_quota_best_effort(account).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(vec![account])
+    Ok(vec![updated])
 }
 
 #[tauri::command]
-pub fn export_workbuddy_ai_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    workbuddy_ai_account::export_accounts(&account_ids)
+pub async fn export_workbuddy_ai_accounts(account_ids: Vec<String>) -> Result<String, String> {
+    blocking(move || workbuddy_ai_account::export_accounts(&account_ids)).await
 }
 
 #[tauri::command]
@@ -44,9 +75,10 @@ pub async fn workbuddy_ai_oauth_login_complete(
     login_id: String,
 ) -> Result<WorkbuddyAccount, String> {
     let session = workbuddy_ai_oauth::complete(&login_id).await?;
-    let account = workbuddy_ai_account::store_session(session)?;
+    let account = blocking(move || workbuddy_ai_account::store_session(session)).await?;
+    let updated = refresh_quota_best_effort(account).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(account)
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -60,9 +92,10 @@ pub async fn add_workbuddy_ai_account_with_token(
     access_token: String,
 ) -> Result<WorkbuddyAccount, String> {
     let session = workbuddy_ai_oauth::session_from_access_token(&access_token).await?;
-    let account = workbuddy_ai_account::store_session(session)?;
+    let account = blocking(move || workbuddy_ai_account::store_session(session)).await?;
+    let updated = refresh_quota_best_effort(account).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(account)
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -70,33 +103,44 @@ pub async fn refresh_workbuddy_ai_token(
     app: AppHandle,
     account_id: String,
 ) -> Result<WorkbuddyAccount, String> {
+    let id = account_id.clone();
     let _guard = workbuddy_ai_account::RefreshGuard::acquire(&account_id)?;
-    let previous = workbuddy_ai_account::load(&account_id)?;
+    let previous = blocking(move || workbuddy_ai_account::load(&id)).await?;
     let session = previous
         .auth_raw
         .as_ref()
-        .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
-    let renewed = workbuddy_ai_oauth::renew_auth(session).await?;
-    let saved = workbuddy_ai_account::store_refreshed_session(&previous, renewed)?;
-    let usage = workbuddy_ai_oauth::credit_usage(
-        saved
-            .auth_raw
-            .as_ref()
-            .ok_or("WORKBUDDY_AI_MISSING_SESSION")?,
-    )
-    .await;
-    let updated = workbuddy_ai_account::update_quota(&saved.id, &saved.access_token, usage)?;
+        .ok_or("WORKBUDDY_AI_MISSING_SESSION")?
+        .clone();
+    let saved = match workbuddy_ai_oauth::renew_auth(&session).await {
+        Ok(renewed) => {
+            let prev_clone = previous.clone();
+            blocking(move || workbuddy_ai_account::store_refreshed_session(&prev_clone, renewed))
+                .await?
+        }
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[WorkBuddy AI] Token renewal failed for {} (continuing with quota check): {}",
+                previous.id, error
+            ));
+            previous
+        }
+    };
+    let updated = refresh_quota_best_effort(saved).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(updated)
 }
 
 #[tauri::command]
 pub async fn refresh_all_workbuddy_ai_tokens(app: AppHandle) -> Result<i32, String> {
-    let accounts = workbuddy_ai_account::list()?;
+    let accounts = blocking(workbuddy_ai_account::list).await?;
     let mut success = 0i32;
     for account in accounts {
         match refresh_workbuddy_ai_token(app.clone(), account.id.clone()).await {
-            Ok(_) => success += 1,
+            Ok(updated) if updated.quota_query_last_error.is_none() => success += 1,
+            Ok(updated) => logger::log_warn(&format!(
+                "[WorkBuddy AI] Quota refresh failed for {}: {:?}",
+                account.id, updated.quota_query_last_error
+            )),
             Err(error) => logger::log_warn(&format!(
                 "[WorkBuddy AI] Refresh failed for {}: {}",
                 account.id, error
@@ -108,17 +152,18 @@ pub async fn refresh_all_workbuddy_ai_tokens(app: AppHandle) -> Result<i32, Stri
 }
 
 #[tauri::command]
-pub fn update_workbuddy_ai_account_tags(
+pub async fn update_workbuddy_ai_account_tags(
     account_id: String,
     tags: Vec<String>,
 ) -> Result<WorkbuddyAccount, String> {
-    workbuddy_ai_account::update_tags(&account_id, tags)
+    blocking(move || workbuddy_ai_account::update_tags(&account_id, tags)).await
 }
 
 #[tauri::command]
 pub async fn switch_workbuddy_ai_account(app: AppHandle, account_id: String) -> Result<(), String> {
-    let result = workbuddy_ai_account::switch(&account_id);
+    let result = blocking(move || workbuddy_ai_account::switch(&account_id)).await;
     if let Err(err) = &result {
+        logger::log_warn(&format!("[WorkBuddy AI] Switch failed: {err}"));
         if err.starts_with("APP_PATH_NOT_FOUND:") {
             let _ = app.emit(
                 "app:path_missing",
@@ -134,7 +179,7 @@ pub async fn switch_workbuddy_ai_account(app: AppHandle, account_id: String) -> 
 pub async fn get_checkin_status_workbuddy_ai(
     account_id: String,
 ) -> Result<CheckinStatusResponse, String> {
-    let account = workbuddy_ai_account::load(&account_id)?;
+    let account = blocking(move || workbuddy_ai_account::load(&account_id)).await?;
     let session = account
         .auth_raw
         .as_ref()
@@ -147,7 +192,8 @@ pub async fn checkin_workbuddy_ai(
     app: AppHandle,
     account_id: String,
 ) -> Result<CheckinResponse, String> {
-    let account = workbuddy_ai_account::load(&account_id)?;
+    let id = account_id.clone();
+    let account = blocking(move || workbuddy_ai_account::load(&id)).await?;
     let session = account
         .auth_raw
         .as_ref()
@@ -164,7 +210,11 @@ pub async fn checkin_workbuddy_ai(
                 .credit
                 .map(|credit| serde_json::json!({ "credit": credit }))
         });
-        let _ = workbuddy_ai_account::update_checkin_info(&account_id, Some(now), streak, reward);
+        let id = account_id.clone();
+        let _ = blocking(move || {
+            workbuddy_ai_account::update_checkin_info(&id, Some(now), streak, reward)
+        })
+        .await;
         let _ = crate::modules::tray::update_tray_menu(&app);
         let _ = app.emit(
             "workbuddy_ai:checkin_completed",
