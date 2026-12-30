@@ -4,6 +4,7 @@ set -euo pipefail
 APP_NAME="Cockpit Tools"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+CLI_INSTALL_DIR="${CLI_INSTALL_DIR:-}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 AUTO_INSTALL_DEPS="${AUTO_INSTALL_DEPS:-1}"
@@ -249,6 +250,16 @@ log "Building the macOS application"
 # which require the maintainer's Tauri updater private key. Disable them here.
 npm run tauri -- build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
+log "Building the CLI binaries (cockpit, cockpit-cli)"
+cargo build --release -p cockpit-cli
+
+CLI_BINS=()
+for bin_name in cockpit cockpit-cli; do
+  bin_path="$REPO_ROOT/target/release/$bin_name"
+  [[ -f "$bin_path" ]] || die "Build succeeded but $bin_name could not be found at $bin_path."
+  CLI_BINS+=("$bin_path")
+done
+
 APP_BUNDLE="$(find "$REPO_ROOT/target" -type d -path "*/release/bundle/macos/$APP_NAME.app" -print 2>/dev/null | head -n 1 || true)"
 if [[ -z "$APP_BUNDLE" ]]; then
   APP_BUNDLE="$(find "$REPO_ROOT/target" -type d -name "$APP_NAME.app" -print 2>/dev/null | head -n 1 || true)"
@@ -259,9 +270,15 @@ SELECTED_IDENTITY="$(detect_signing_identity)"
 log "Signing $APP_BUNDLE"
 if [[ "$SELECTED_IDENTITY" == "-" ]]; then
   codesign --force --deep --sign - "$APP_BUNDLE"
+  for bin_path in "${CLI_BINS[@]}"; do
+    codesign --force --sign - "$bin_path"
+  done
 else
   log "Using signing identity: $SELECTED_IDENTITY"
   codesign --force --deep --options runtime --timestamp --sign "$SELECTED_IDENTITY" "$APP_BUNDLE"
+  for bin_path in "${CLI_BINS[@]}"; do
+    codesign --force --options runtime --timestamp --sign "$SELECTED_IDENTITY" "$bin_path"
+  done
 fi
 
 log "Verifying code signature"
@@ -270,6 +287,7 @@ codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 if [[ "$SKIP_INSTALL" == "1" ]]; then
   log "Build complete (installation skipped)"
   printf '%s\n' "$APP_BUNDLE"
+  printf '%s\n' "${CLI_BINS[@]}"
   exit 0
 fi
 
@@ -297,7 +315,63 @@ fi
 log "Verifying installed application"
 codesign --verify --deep --strict --verbose=2 "$DEST"
 
+resolve_cli_install_dir() {
+  if [[ -n "$CLI_INSTALL_DIR" ]]; then
+    printf '%s\n' "$CLI_INSTALL_DIR"
+    return
+  fi
+  if [[ -d /opt/homebrew/bin && -w /opt/homebrew/bin ]]; then
+    printf '%s\n' /opt/homebrew/bin
+    return
+  fi
+  if [[ -d /usr/local/bin && -w /usr/local/bin ]]; then
+    printf '%s\n' /usr/local/bin
+    return
+  fi
+  if [[ ":$PATH:" == *":$HOME/.local/bin:"* ]]; then
+    printf '%s\n' "$HOME/.local/bin"
+    return
+  fi
+  printf '%s\n' /usr/local/bin
+}
+
+RESOLVED_CLI_DIR="$(resolve_cli_install_dir)"
+log "Installing CLI binaries to $RESOLVED_CLI_DIR"
+
+install_cli_bins() {
+  local use_sudo="${1:-0}"
+  if [[ "$use_sudo" == "1" ]]; then
+    sudo mkdir -p "$RESOLVED_CLI_DIR"
+  else
+    mkdir -p "$RESOLVED_CLI_DIR"
+  fi
+  for bin_path in "${CLI_BINS[@]}"; do
+    local bin_name dest_bin
+    bin_name="$(basename "$bin_path")"
+    dest_bin="$RESOLVED_CLI_DIR/$bin_name"
+    if [[ "$use_sudo" == "1" ]]; then
+      sudo install -m 0755 "$bin_path" "$dest_bin"
+      sudo xattr -d com.apple.quarantine "$dest_bin" 2>/dev/null || true
+    else
+      install -m 0755 "$bin_path" "$dest_bin"
+      xattr -d com.apple.quarantine "$dest_bin" 2>/dev/null || true
+    fi
+    codesign --verify --strict "$dest_bin"
+  done
+}
+
+if [[ -w "$RESOLVED_CLI_DIR" ]] || [[ ! -e "$RESOLVED_CLI_DIR" && -w "$(dirname "$RESOLVED_CLI_DIR")" ]]; then
+  install_cli_bins 0
+else
+  log "Administrator permission is required to write to $RESOLVED_CLI_DIR"
+  install_cli_bins 1
+fi
+
 printf '\nInstalled successfully: %s\n' "$DEST"
+printf 'CLI binaries installed: %s/cockpit, %s/cockpit-cli\n' "$RESOLVED_CLI_DIR" "$RESOLVED_CLI_DIR"
+if [[ ":$PATH:" != *":$RESOLVED_CLI_DIR:"* ]]; then
+  printf 'Note: %s is not currently in your PATH.\n' "$RESOLVED_CLI_DIR"
+fi
 printf 'Signing identity: %s\n' "$SELECTED_IDENTITY"
 if [[ "$SELECTED_IDENTITY" == "-" ]]; then
   printf 'This is an ad-hoc signed local build intended for installation on your own Mac(s).\n'
