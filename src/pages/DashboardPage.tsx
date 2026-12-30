@@ -3067,12 +3067,27 @@ export function DashboardPage({
     return result;
   }, [antigravityRuntimeTarget, platformGroups, remoteHiddenPlatformSet, visibleDashboardEntryOrder]);
   const isSinglePlatformMode = visibleDashboardCardIds.length === 1;
-  const cardRows = useMemo(() => {
-    const rows: PlatformId[][] = [];
-    for (let i = 0; i < visibleDashboardCardIds.length; i += 2) {
-      rows.push(visibleDashboardCardIds.slice(i, i + 2));
-    }
-    return rows;
+  const [isNarrowDashboard, setIsNarrowDashboard] = React.useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 900px)').matches
+      : false,
+  );
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 900px)');
+    const onChange = (event: MediaQueryListEvent) => setIsNarrowDashboard(event.matches);
+    setIsNarrowDashboard(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const cardColumns = useMemo(() => {
+    const left: PlatformId[] = [];
+    const right: PlatformId[] = [];
+    visibleDashboardCardIds.forEach((cardId, index) => {
+      if (index % 2 === 0) left.push(cardId);
+      else right.push(cardId);
+    });
+    return { left, right };
   }, [visibleDashboardCardIds]);
 
   const handleHidePlatformCard = useCallback((platformId: PlatformId) => {
@@ -3689,17 +3704,18 @@ export function DashboardPage({
 
       {/* Main Comparison Section */}
       <div className="cards-section">
-        {cardRows.map((row, rowIndex) => (
-          <div
-            className={`cards-split-row${isSinglePlatformMode ? ' single-platform-row' : ''}`}
-            key={`row-${rowIndex}`}
-          >
-            {row.map((cardId) => (
-              renderPlatformCard(cardId)
-            ))}
-            {!isSinglePlatformMode && row.length < 2 && <div className="main-card main-card-placeholder" />}
+        {isNarrowDashboard ? (
+          visibleDashboardCardIds.map((cardId) => renderPlatformCard(cardId))
+        ) : (
+          <div className={`cards-masonry${isSinglePlatformMode ? ' single-platform-row' : ''}`}>
+            <div className="cards-masonry-column">
+              {cardColumns.left.map((cardId) => renderPlatformCard(cardId))}
+            </div>
+            <div className="cards-masonry-column">
+              {cardColumns.right.map((cardId) => renderPlatformCard(cardId))}
+            </div>
           </div>
-        ))}
+        )}
       </div>
 
       {tagModalState && (

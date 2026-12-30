@@ -172,12 +172,25 @@
   gap: 20px;
 }
 
+.cards-masonry {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+  align-items: start;
+}
+
+.cards-masonry-column {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
 .cards-split-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 20px;
-  /* Auto height based on content, or min-height */
-  min-height: 400px; 
+  align-items: start;
 }
 
 .cards-split-row.single-platform-row {
@@ -208,6 +221,7 @@
 }
 
 @media (max-width: 900px) {
+  .cards-masonry,
   .cards-split-row,
   .cards-split-row.single-platform-row {
     grid-template-columns: 1fr;
