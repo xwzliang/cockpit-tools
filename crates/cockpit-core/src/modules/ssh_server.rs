@@ -6,7 +6,10 @@ use crate::models::ssh_server::{
 };
 use crate::models::workbuddy::WorkbuddyAccount;
 use crate::models::Account;
-use crate::modules::{account, atomic_write, codex_account, logger, workbuddy_account};
+use crate::modules::{
+    account, atomic_write, codex_account, logger, workbuddy_account, workbuddy_ai_account,
+    workbuddy_auth_crypto,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -36,6 +39,8 @@ pub struct SshServerList {
     pub selected_antigravity_server_id: Option<String>,
     #[serde(default)]
     pub selected_workbuddy_server_id: Option<String>,
+    #[serde(default)]
+    pub selected_workbuddy_ai_server_id: Option<String>,
     pub servers: Vec<SshServer>,
 }
 
@@ -240,6 +245,9 @@ fn validate_server(server: &SshServer) -> Result<(), String> {
     if contains_control_separator(&server.workbuddy_home) {
         return Err("SSH server workbuddy_home contains unsupported characters".to_string());
     }
+    if contains_control_separator(&server.workbuddy_ai_home) {
+        return Err("SSH server workbuddy_ai_home contains unsupported characters".to_string());
+    }
     if server.host.starts_with('-') || server.host.chars().any(char::is_whitespace) {
         return Err("SSH host must be a hostname or SSH config alias".to_string());
     }
@@ -282,6 +290,7 @@ fn normalize_server(
         server.antigravity_home = default_antigravity_home();
     }
     server.workbuddy_home = normalize_text(&server.workbuddy_home);
+    server.workbuddy_ai_home = normalize_text(&server.workbuddy_ai_home);
     if server.port == 0 {
         server.port = 22;
     }
@@ -301,6 +310,9 @@ fn normalize_server(
         }
         if server.last_workbuddy_sync.is_none() {
             server.last_workbuddy_sync = existing.last_workbuddy_sync.clone();
+        }
+        if server.last_workbuddy_ai_sync.is_none() {
+            server.last_workbuddy_ai_sync = existing.last_workbuddy_ai_sync.clone();
         }
     }
     if let Some(policy) = &server.antigravity_account_policy {
@@ -371,6 +383,7 @@ pub fn list_servers() -> Result<SshServerList, String> {
         selected_server_id: store.selected_server_id,
         selected_antigravity_server_id: store.selected_antigravity_server_id,
         selected_workbuddy_server_id: store.selected_workbuddy_server_id,
+        selected_workbuddy_ai_server_id: store.selected_workbuddy_ai_server_id,
         servers: store.servers,
     })
 }
@@ -396,6 +409,7 @@ pub fn delete_server(server_id: &str) -> Result<SshServerList, String> {
     store.servers.retain(|server| server.id != server_id);
     if store.selected_antigravity_server_id.as_deref() == Some(server_id) { store.selected_antigravity_server_id = None; }
     if store.selected_workbuddy_server_id.as_deref() == Some(server_id) { store.selected_workbuddy_server_id = None; }
+    if store.selected_workbuddy_ai_server_id.as_deref() == Some(server_id) { store.selected_workbuddy_ai_server_id = None; }
     if store.selected_server_id.as_deref() == Some(server_id) {
         store.selected_server_id = None;
     }
@@ -422,6 +436,7 @@ pub fn select_server(server_id: Option<String>, platform: Option<String>) -> Res
         "codex" => store.selected_server_id = selected,
         "antigravity" => store.selected_antigravity_server_id = selected,
         "workbuddy" => store.selected_workbuddy_server_id = selected,
+        "workbuddy_ai" | "workbuddy-ai" => store.selected_workbuddy_ai_server_id = selected,
         other => return Err(format!("Unknown SSH platform: {}", other)),
     }
     save_store(&store)?;
@@ -2251,25 +2266,266 @@ fn persist_workbuddy_sync_status(
     Ok(result_from_workbuddy_status(&server, status))
 }
 
-async fn upload_and_verify_workbuddy_bundle(
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    STANDARD.encode(bytes)
+}
+
+fn workbuddy_windows_remote_sync_ps() -> &'static str {
+    r#"param($payload)
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$edition = [string]$payload.edition
+$customHome = ([string]$payload.workbuddy_home).Trim()
+$sessionJson = [string]$payload.session_json
+$expectedToken = [string]$payload.access_token
+
+if ($edition -eq "workbuddy_ai") {
+  $configDirName = ".workbuddy-ai"
+  $authFileName = "workbuddy-desktop-ai.info"
+  $appDirs = @("WorkBuddyAI", "WorkBuddy AI", "workbuddy-ai")
+  $launcherName = "WorkBuddyAI.exe"
+  $appExeName = "WorkBuddyAI-app.exe"
+  $procNames = @("WorkBuddyAI-app", "WorkBuddyAI")
+} else {
+  $configDirName = ".workbuddy"
+  $authFileName = "workbuddy-desktop.info"
+  $appDirs = @("WorkBuddy", "workbuddy")
+  $launcherName = "WorkBuddy.exe"
+  $appExeName = "WorkBuddy-app.exe"
+  $procNames = @("WorkBuddy-app", "WorkBuddy")
+}
+
+$localAuth = Join-Path (Join-Path $env:USERPROFILE $configDirName) (Join-Path "auth" $authFileName)
+$sharedAuth = Join-Path $env:LOCALAPPDATA (Join-Path "CodeBuddyExtension\Data\Public\auth" $authFileName)
+if ($customHome) {
+  $authDir = $customHome
+  $authFile = Join-Path $authDir $authFileName
+} elseif ((Test-Path $localAuth) -or (Test-Path ($localAuth.Replace(".info", ".info.migrated"))) -or (Test-Path ($localAuth + ".logged-out"))) {
+  $authFile = $localAuth
+  $authDir = Split-Path -Parent $authFile
+} else {
+  $authFile = $sharedAuth
+  $authDir = Split-Path -Parent $authFile
+}
+
+New-Item -ItemType Directory -Force -Path $authDir | Out-Null
+
+$launcher = $null
+$nodeExe = $null
+foreach ($d in $appDirs) {
+  $base = Join-Path $env:LOCALAPPDATA (Join-Path "Programs" $d)
+  $candLauncher = Join-Path $base $launcherName
+  if (Test-Path $candLauncher) { $launcher = $candLauncher }
+  $versionsDir = Join-Path $base "versions"
+  if (Test-Path $versionsDir) {
+    $candNode = Get-ChildItem -Path $versionsDir -Directory | Sort-Object { try { [version]$_.Name } catch { [version]"0.0" } } -Descending | ForEach-Object { Join-Path $_.FullName $appExeName } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($candNode) { $nodeExe = $candNode; break }
+  }
+}
+
+$encryptedExisting = $false
+if (Test-Path $authFile) {
+  $existingRaw = Get-Content -Raw -Encoding UTF8 $authFile
+  if ($existingRaw -match '"\$wbEncrypted"') { $encryptedExisting = $true }
+}
+
+foreach ($pn in $procNames) {
+  Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 600
+
+$finalJson = $sessionJson
+if ($encryptedExisting) {
+  if (-not $nodeExe) { throw "ssh_remote_workbuddy_key_exe_missing" }
+  $tmpIn = Join-Path $env:TEMP ("wb_sync_in_" + [guid]::NewGuid().ToString("N") + ".json")
+  $tmpOut = Join-Path $env:TEMP ("wb_sync_out_" + [guid]::NewGuid().ToString("N") + ".json")
+  $tmpJs = Join-Path $env:TEMP ("wb_sync_" + [guid]::NewGuid().ToString("N") + ".js")
+  try {
+    [IO.File]::WriteAllText($tmpIn, $sessionJson, (New-Object System.Text.UTF8Encoding($false)))
+    $nodeScript = @'
+const fs = require("fs");
+const crypto = require("crypto");
+const inPath = process.argv[2];
+const outPath = process.argv[3];
+const expected = process.argv[4];
+const storage = process._linkedBinding("electron_browser_workbuddy_storage");
+const p = JSON.parse(storage.loggerGet());
+if (p.version !== 1 || typeof p.atRestSecretKey !== "string") process.exit(2);
+const key = crypto.createHash("sha256").update(p.atRestSecretKey, "utf8").digest();
+const keyId = crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+function u32(n) { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; }
+const aad = Buffer.concat([
+  Buffer.from("WB-AAD\0\x01", "binary"),
+  u32(5), Buffer.from("WBEV1"),
+  u32(6), Buffer.from("sym-v1"),
+  u32(1),
+  u32(keyId.length), Buffer.from(keyId),
+  Buffer.from([2, 0, 0]),
+]);
+function seal(str) {
+  const nonce = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", key, nonce);
+  c.setAAD(aad);
+  const ct = Buffer.concat([c.update(str, "utf8"), c.final()]);
+  const tag = c.getAuthTag();
+  const env = { suite: 1, keyId, nonce: nonce.toString("base64"), authTag: tag.toString("base64"), ciphertext: ct.toString("base64") };
+  return { "$wbEncrypted": 1, envelope: Buffer.from(JSON.stringify(env)).toString("base64") };
+}
+function open(w) {
+  const env = JSON.parse(Buffer.from(w.envelope, "base64").toString("utf8"));
+  const d = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(env.nonce, "base64"));
+  d.setAAD(aad);
+  d.setAuthTag(Buffer.from(env.authTag, "base64"));
+  return Buffer.concat([d.update(Buffer.from(env.ciphertext, "base64")), d.final()]).toString("utf8");
+}
+function encField(obj, k) { if (obj && typeof obj[k] === "string") obj[k] = seal(obj[k]); }
+const session = JSON.parse(fs.readFileSync(inPath, "utf8"));
+if (session.auth) { encField(session.auth, "accessToken"); encField(session.auth, "refreshToken"); }
+if (session.account) { encField(session.account, "nickname"); encField(session.account, "phoneNumber"); encField(session.account, "departmentFullName"); }
+for (const col of ["accounts", "allAccounts"]) {
+  if (Array.isArray(session[col])) {
+    for (const item of session[col]) { encField(item, "nickname"); encField(item, "phoneNumber"); encField(item, "departmentFullName"); }
+  }
+}
+if (open(session.auth.accessToken) !== expected) process.exit(4);
+fs.writeFileSync(outPath, JSON.stringify(session, null, 2), "utf8");
+'@
+    [IO.File]::WriteAllText($tmpJs, $nodeScript, (New-Object System.Text.UTF8Encoding($false)))
+    $env:ELECTRON_RUN_AS_NODE = "1"
+    Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+    $proc = Start-Process -FilePath $nodeExe -ArgumentList @("`"$tmpJs`"", "`"$tmpIn`"", "`"$tmpOut`"", "`"$expectedToken`"") -Wait -PassThru -NoNewWindow
+    if ($proc.ExitCode -ne 0 -or -not (Test-Path $tmpOut)) { throw "ssh_remote_workbuddy_encrypt_failed:$($proc.ExitCode)" }
+    $finalJson = [IO.File]::ReadAllText($tmpOut, [System.Text.Encoding]::UTF8)
+  } finally {
+    Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+    Remove-Item $tmpIn, $tmpOut, $tmpJs -Force -ErrorAction SilentlyContinue
+  }
+}
+
+if (Test-Path $authFile) {
+  Copy-Item -Path $authFile -Destination ($authFile + ".cockpit.bak") -Force
+}
+
+$tmpTarget = Join-Path $authDir (".workbuddy-auth-" + [guid]::NewGuid().ToString("N") + ".tmp")
+[IO.File]::WriteAllText($tmpTarget, $finalJson, (New-Object System.Text.UTF8Encoding($false)))
+Move-Item -Path $tmpTarget -Destination $authFile -Force
+
+$logoutMarker = $authFile + ".logged-out"
+if (Test-Path $logoutMarker) { Remove-Item $logoutMarker -Force }
+
+$written = Get-Content -Raw -Encoding UTF8 $authFile | ConvertFrom-Json
+foreach ($req in @("account", "auth", "accounts", "allAccounts")) {
+  if ($null -eq $written.$req) { throw "ssh_remote_workbuddy_verify_failed:missing_$req" }
+}
+if (-not $encryptedExisting -and $written.auth.accessToken -ne $expectedToken) {
+  throw "ssh_remote_workbuddy_verify_failed:token_mismatch"
+}
+
+$relaunched = $false
+if ($launcher -and (Test-Path $launcher)) {
+  Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+  $launcherDir = Split-Path -Parent $launcher
+  $sshSession = (Get-Process -Id $PID).SessionId
+  $exp = Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($sshSession -eq 0 -and $exp) {
+    $taskName = "CockpitToolsRelaunch_" + [guid]::NewGuid().ToString("N")
+    try {
+      $expOwner = (Get-WmiObject Win32_Process -Filter ("ProcessId=" + $exp.Id) -ErrorAction SilentlyContinue).GetOwner()
+      $userId = if ($expOwner -and $expOwner.Domain) { "$($expOwner.Domain)\$($expOwner.User)" } else { (whoami) }
+      $action = New-ScheduledTaskAction -Execute $launcher -WorkingDirectory $launcherDir
+      $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive
+      Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+      Start-ScheduledTask -TaskName $taskName
+      Start-Sleep -Seconds 2
+      $relaunched = $true
+    } finally {
+      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    }
+  } else {
+    Start-Process -FilePath $launcher -WorkingDirectory $launcherDir | Out-Null
+    $relaunched = $true
+  }
+}
+Write-Output (@{ ok = $true; auth_file = $authFile; encrypted = $encryptedExisting; relaunched = $relaunched } | ConvertTo-Json -Compress)"#
+}
+
+async fn is_remote_windows(server: &SshServer) -> bool {
+    let probe = "$ProgressPreference='SilentlyContinue';Write-Output $env:OS";
+    let encoded = encode_powershell_utf16le_base64(probe);
+    run_ssh(
+        server,
+        10,
+        &[
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ],
+        None,
+    )
+    .await
+    .map(|out| {
+        out.lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("Windows_NT"))
+    })
+    .unwrap_or(false)
+}
+
+async fn upload_and_verify_workbuddy_bundle_for_edition(
     server: &SshServer,
     bundle: &WorkbuddyAccountProjectionBundle,
+    edition: &str,
+    custom_home: &str,
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "workbuddy_home": server.workbuddy_home,
-        "session_json": bundle.session_json,
-        "access_token": bundle.access_token,
-    });
-    let payload_json = serde_json::to_string(&payload)
-        .map_err(|e| format!("Failed to serialize WorkBuddy SSH payload: {}", e))?;
-    // Encode the script as base64 so it never consumes stdin (reserved for JSON payload)
-    // and survives remote shell joining without quoting bugs.
-    let encoded_script = STANDARD.encode(workbuddy_remote_sync_script());
-    let remote_cmd = format!(
-        "python3 -c \"import base64; exec(base64.b64decode('{}').decode())\"",
-        encoded_script
-    );
-    let output = run_ssh(server, SYNC_TIMEOUT_SECS, &[&remote_cmd], Some(payload_json)).await?;
+    let output = if is_remote_windows(server).await {
+        let payload = serde_json::json!({
+            "edition": edition,
+            "workbuddy_home": custom_home,
+            "session_json": bundle.session_json,
+            "access_token": bundle.access_token,
+            "script": workbuddy_windows_remote_sync_ps(),
+        });
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|e| format!("Failed to serialize WorkBuddy SSH payload: {}", e))?;
+        // Keep -EncodedCommand compact so it fits inside cmd.exe's 8191-char limit
+        // and avoids quoting/MSYS path mangling across cmd, PowerShell, and Git Bash.
+        let bootstrap = "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ProgressPreference='SilentlyContinue';$j=[Console]::In.ReadToEnd()|ConvertFrom-Json;&([scriptblock]::Create($j.script)) $j";
+        let encoded_ps = encode_powershell_utf16le_base64(bootstrap);
+        run_ssh(
+            server,
+            SYNC_TIMEOUT_SECS,
+            &[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                &encoded_ps,
+            ],
+            Some(payload_json),
+        )
+        .await?
+    } else {
+        let payload = serde_json::json!({
+            "edition": edition,
+            "workbuddy_home": custom_home,
+            "session_json": bundle.session_json,
+            "access_token": bundle.access_token,
+        });
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|e| format!("Failed to serialize WorkBuddy SSH payload: {}", e))?;
+        let encoded_script = STANDARD.encode(workbuddy_remote_sync_script());
+        let remote_cmd = format!(
+            "python3 -c \"import base64; exec(base64.b64decode('{}').decode())\"",
+            encoded_script
+        );
+        run_ssh(server, SYNC_TIMEOUT_SECS, &[&remote_cmd], Some(payload_json)).await?
+    };
+
     let stdout = output.trim();
     if stdout.is_empty() {
         return Err("ssh_remote_workbuddy_verify_failed: empty remote response".to_string());
@@ -2289,6 +2545,181 @@ async fn upload_and_verify_workbuddy_bundle(
         ));
     }
     Ok(())
+}
+
+async fn upload_and_verify_workbuddy_bundle(
+    server: &SshServer,
+    bundle: &WorkbuddyAccountProjectionBundle,
+) -> Result<(), String> {
+    upload_and_verify_workbuddy_bundle_for_edition(
+        server,
+        bundle,
+        "workbuddy",
+        &server.workbuddy_home,
+    )
+    .await
+}
+
+static WORKBUDDY_AI_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn build_workbuddy_ai_projection_bundle(
+    account: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccountProjectionBundle, String> {
+    let mut normalized = account.clone();
+    if let Some(raw) = account.auth_raw.as_ref() {
+        if workbuddy_account::contains_encrypted_wrapper(raw) {
+            workbuddy_auth_crypto::prepare_international()?;
+            normalized.auth_raw = Some(workbuddy_auth_crypto::decode_for_edition(raw, true)?);
+        }
+    }
+    if let Some(raw) = account.profile_raw.as_ref() {
+        if workbuddy_account::contains_encrypted_wrapper(raw) {
+            workbuddy_auth_crypto::prepare_international()?;
+            let wrapped = serde_json::json!({ "account": raw });
+            let decoded = workbuddy_auth_crypto::decode_for_edition(&wrapped, true)?;
+            normalized.profile_raw = decoded.get("account").cloned();
+        }
+    }
+    build_workbuddy_projection_bundle(&normalized)
+}
+
+fn persist_workbuddy_ai_sync_status(
+    server_id: &str,
+    status: SshWorkbuddySyncStatus,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let mut store = load_store()?;
+    let index = store
+        .servers
+        .iter()
+        .position(|server| server.id == server_id)
+        .ok_or_else(|| format!("SSH server not found: {}", server_id))?;
+    store.servers[index].last_workbuddy_ai_sync = Some(status.clone());
+    store.servers[index].updated_at = now_timestamp();
+    let server = store.servers[index].clone();
+    save_store(&store)?;
+    Ok(result_from_workbuddy_status(&server, status))
+}
+
+async fn sync_workbuddy_ai_account_to_server(
+    server: SshServer,
+    account: &WorkbuddyAccount,
+) -> SshWorkbuddySyncResult {
+    let synced_at = now_timestamp();
+    let attempt = async {
+        validate_server(&server)?;
+        let acct = account.clone();
+        let bundle = tokio::task::spawn_blocking(move || build_workbuddy_ai_projection_bundle(&acct))
+            .await
+            .map_err(|e| format!("workbuddy_ai_bundle_task_failed: {e}"))??;
+        upload_and_verify_workbuddy_bundle_for_edition(
+            &server,
+            &bundle,
+            "workbuddy_ai",
+            &server.workbuddy_ai_home,
+        )
+        .await?;
+        Ok::<_, String>(bundle)
+    }
+    .await;
+
+    let status = match attempt {
+        Ok(bundle) => SshWorkbuddySyncStatus {
+            account_id: bundle.account_id,
+            account_email: bundle.account_email,
+            bundle_hash: bundle.bundle_hash,
+            synced_at,
+            verified: true,
+            error: None,
+        },
+        Err(error) => SshWorkbuddySyncStatus {
+            account_id: account.id.clone(),
+            account_email: account.email.clone(),
+            bundle_hash: String::new(),
+            synced_at,
+            verified: false,
+            error: Some(sanitize_error(error)),
+        },
+    };
+
+    match persist_workbuddy_ai_sync_status(&server.id, status.clone()) {
+        Ok(result) => result,
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[WorkBuddy AI SSH] Failed to persist sync status: server_id={}, error={}",
+                server.id, error
+            ));
+            result_from_workbuddy_status(&server, status)
+        }
+    }
+}
+
+pub async fn sync_current_workbuddy_ai_account_to_server(
+    server_id: Option<String>,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let _guard = WORKBUDDY_AI_SYNC_LOCK.lock().await;
+    let store = load_store()?;
+    let server = if let Some(server_id) = server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        store
+            .servers
+            .iter()
+            .find(|server| server.id == server_id)
+            .cloned()
+            .ok_or_else(|| format!("SSH server not found: {}", server_id))?
+    } else {
+        store
+            .selected_workbuddy_ai_server_id
+            .as_ref()
+            .and_then(|id| store.servers.iter().find(|s| &s.id == id))
+            .cloned()
+            .ok_or_else(|| "ssh_not_configured: no selected WorkBuddy AI SSH server".to_string())?
+    };
+    let current_id = workbuddy_ai_account::current_id()?
+        .or_else(|| {
+            crate::modules::provider_current_state::get_current_account_id("workbuddy_ai")
+                .ok()
+                .flatten()
+        })
+        .ok_or_else(|| "No current WorkBuddy AI account".to_string())?;
+    let account = workbuddy_ai_account::load(&current_id)?;
+    Ok(sync_workbuddy_ai_account_to_server(server, &account).await)
+}
+
+pub async fn sync_workbuddy_ai_account_to_server_by_id(
+    server_id: String,
+    account_id: String,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let _guard = WORKBUDDY_AI_SYNC_LOCK.lock().await;
+    let store = load_store()?;
+    let server = store
+        .servers
+        .iter()
+        .find(|server| server.id == server_id.trim())
+        .cloned()
+        .ok_or_else(|| format!("SSH server not found: {}", server_id))?;
+    let account = workbuddy_ai_account::load(account_id.trim())?;
+    let result = sync_workbuddy_ai_account_to_server(server, &account).await;
+    crate::host_runtime::emit("workbuddy_ai:ssh-sync-result", &result);
+    Ok(result)
+}
+
+pub async fn sync_selected_server_after_workbuddy_ai_switch(
+    account: &WorkbuddyAccount,
+) -> Option<SshWorkbuddySyncResult> {
+    let _guard = WORKBUDDY_AI_SYNC_LOCK.lock().await;
+    let store = load_store().ok()?;
+    let server = store
+        .selected_workbuddy_ai_server_id
+        .as_ref()
+        .and_then(|id| store.servers.iter().find(|s| &s.id == id))
+        .cloned()?;
+    if !server.sync_on_workbuddy_ai_switch {
+        return None;
+    }
+    Some(sync_workbuddy_ai_account_to_server(server, account).await)
 }
 
 async fn sync_workbuddy_account_to_server(
@@ -2514,16 +2945,19 @@ mod tests {
             codex_home: "~/.codex".to_string(),
             antigravity_home: "~/.gemini".to_string(),
             workbuddy_home: String::new(),
+            workbuddy_ai_home: String::new(),
             auth: SshAuthConfig::Agent,
             sync_on_codex_switch: true,
             sync_on_antigravity_switch: false,
             sync_on_workbuddy_switch: false,
+            sync_on_workbuddy_ai_switch: false,
             antigravity_account_policy: None,
             created_at: 1,
             updated_at: 1,
             last_sync: None,
             last_antigravity_sync: None,
             last_workbuddy_sync: None,
+            last_workbuddy_ai_sync: None,
         }
     }
 
@@ -3215,22 +3649,26 @@ printf '{"quota":{"remaining":0}}\n'
             codex_home: "~/.codex".to_string(),
             antigravity_home: "~/.gemini".to_string(),
             workbuddy_home: String::new(),
+            workbuddy_ai_home: String::new(),
             auth: SshAuthConfig::Agent,
             sync_on_codex_switch: true,
             sync_on_antigravity_switch: false,
             sync_on_workbuddy_switch: false,
+            sync_on_workbuddy_ai_switch: false,
             antigravity_account_policy: None,
             created_at: now,
             updated_at: now,
             last_sync: None,
             last_antigravity_sync: None,
             last_workbuddy_sync: None,
+            last_workbuddy_ai_sync: None,
         };
         let store = SshServerStore {
             version: STORE_VERSION.to_string(),
             selected_server_id: Some(server.id.clone()),
             selected_antigravity_server_id: None,
             selected_workbuddy_server_id: None,
+            selected_workbuddy_ai_server_id: None,
             servers: vec![server.clone()],
         };
         save_store(&store).expect("write live SSH server store");

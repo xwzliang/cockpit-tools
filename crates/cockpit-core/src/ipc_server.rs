@@ -19,7 +19,8 @@ use crate::modules::{
     grok_account, grok_instance, group_settings, instance, kiro_account, kiro_instance,
     provider_current_state, qoder_account, qoder_instance, qoder_oauth, remote_config, ssh_server,
     trae_account, trae_instance, wakeup_history, windsurf_account, windsurf_instance,
-    workbuddy_account, workbuddy_instance, zcode_account, zcode_instance, zed_account,
+    workbuddy_account, workbuddy_ai_account, workbuddy_ai_oauth, workbuddy_instance, zcode_account,
+    zcode_instance, zed_account,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -260,6 +261,7 @@ fn normalize_platform(raw: &str) -> Result<&'static str, String> {
         "codebuddy" | "cb" => Ok("codebuddy"),
         "codebuddy-cn" | "cbcn" => Ok("codebuddy-cn"),
         "workbuddy" | "wb" => Ok("workbuddy"),
+        "workbuddy-ai" | "wb-ai" => Ok("workbuddy-ai"),
         "qoder" => Ok("qoder"),
         "zed" => Ok("zed"),
         "zcode" => Ok("zcode"),
@@ -284,6 +286,7 @@ fn provider_key(platform: &str) -> &'static str {
         "codebuddy" => "codebuddy",
         "codebuddy-cn" => "codebuddy_cn",
         "workbuddy" => "workbuddy",
+        "workbuddy-ai" => "workbuddy_ai",
         "qoder" => "qoder",
         "zed" => "zed",
         "zcode" => "zcode",
@@ -399,6 +402,10 @@ fn list_accounts_value(platform: &str) -> Result<Value, String> {
             .into_iter()
             .filter_map(|a| serde_json::to_value(a).ok())
             .collect(),
+        "workbuddy-ai" => workbuddy_ai_account::list()?
+            .into_iter()
+            .filter_map(|a| serde_json::to_value(a).ok())
+            .collect(),
         "qoder" => qoder_account::list_accounts()
             .into_iter()
             .filter_map(|a| serde_json::to_value(a).ok())
@@ -501,6 +508,7 @@ fn delete_accounts_impl(platform: &str, ids: &[String]) -> Result<(), String> {
         "codebuddy" => codebuddy_account::remove_accounts(ids),
         "codebuddy-cn" => codebuddy_cn_account::remove_accounts(ids),
         "workbuddy" => workbuddy_account::remove_accounts(ids),
+        "workbuddy-ai" => workbuddy_ai_account::delete(ids.to_vec()),
         "qoder" => qoder_account::remove_accounts(ids),
         "zed" => zed_account::remove_accounts(ids),
         "zcode" => zcode_account::remove_accounts(ids),
@@ -522,6 +530,7 @@ fn set_tags_impl(platform: &str, id: &str, tags: Vec<String>) -> Result<(), Stri
         "codebuddy" => codebuddy_account::update_account_tags(id, tags).map(|_| ()),
         "codebuddy-cn" => codebuddy_cn_account::update_account_tags(id, tags).map(|_| ()),
         "workbuddy" => workbuddy_account::update_account_tags(id, tags).map(|_| ()),
+        "workbuddy-ai" => workbuddy_ai_account::update_tags(id, tags).map(|_| ()),
         "qoder" => qoder_account::update_account_tags(id, tags).map(|_| ()),
         "zed" => zed_account::update_account_tags(id, tags).map(|_| ()),
         "zcode" => zcode_account::update_account_tags(id, tags).map(|_| ()),
@@ -553,6 +562,7 @@ async fn import_json_impl(platform: &str, content: &str) -> Result<Value, String
         "codebuddy" => codebuddy_account::import_from_json(content)?.len(),
         "codebuddy-cn" => codebuddy_cn_account::import_from_json(content)?.len(),
         "workbuddy" => workbuddy_account::import_from_json(content)?.len(),
+        "workbuddy-ai" => workbuddy_ai_account::import_json(content)?.len(),
         "qoder" => qoder_account::import_from_json(content)?.len(),
         "zed" => zed_account::import_from_json(content)?.len(),
         "zcode" => zcode_account::import_from_json(content)?.len(),
@@ -612,6 +622,29 @@ async fn refresh_one_impl(platform: &str, account_id: &str) -> Result<Value, Str
         "workbuddy" => {
             let acc = workbuddy_account::refresh_account_token(account_id).await?;
             serde_json::to_value(acc).map_err(|e| e.to_string())
+        }
+        "workbuddy-ai" => {
+            let _guard = workbuddy_ai_account::RefreshGuard::acquire(account_id)?;
+            let previous = workbuddy_ai_account::load(account_id)?;
+            let session = previous
+                .auth_raw
+                .as_ref()
+                .ok_or("WORKBUDDY_AI_MISSING_SESSION")?
+                .clone();
+            let saved = match workbuddy_ai_oauth::renew_auth(&session).await {
+                Ok(renewed) => workbuddy_ai_account::store_refreshed_session(&previous, renewed)?,
+                Err(_) => previous,
+            };
+            let usage = workbuddy_ai_oauth::credit_usage(
+                saved
+                    .auth_raw
+                    .as_ref()
+                    .ok_or("WORKBUDDY_AI_MISSING_SESSION")?,
+            )
+            .await;
+            let updated =
+                workbuddy_ai_account::update_quota(&saved.id, &saved.access_token, usage)?;
+            serde_json::to_value(updated).map_err(|e| e.to_string())
         }
         "qoder" => Err("Qoder single-account refresh uses OpenAPI batch refresh".to_string()),
         "zed" => {
@@ -695,6 +728,18 @@ async fn refresh_all_impl(platform: &str) -> Result<Value, String> {
             .into_iter()
             .filter(|(_, r)| r.is_ok())
             .count(),
+        "workbuddy-ai" => {
+            let accounts = workbuddy_ai_account::list()?;
+            let mut ok = 0usize;
+            for acc in accounts {
+                if let Ok(updated) = refresh_one_impl("workbuddy-ai", &acc.id).await {
+                    if updated.get("quota_query_last_error").and_then(Value::as_str).is_none() {
+                        ok += 1;
+                    }
+                }
+            }
+            ok
+        }
         "qoder" => qoder_oauth::refresh_all_accounts_from_openapi()
             .await?
             .max(0) as usize,
@@ -1140,6 +1185,11 @@ pub async fn dispatch_method(ctx: &IpcServerContext, req: &IpcRequest) -> IpcRes
         .await
         .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
         "ssh.sync_workbuddy" => ssh_server::sync_current_workbuddy_account_to_server(
+            req_opt_str(params, "server_id").map(ToString::to_string),
+        )
+        .await
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
+        "ssh.sync_workbuddy_ai" => ssh_server::sync_current_workbuddy_ai_account_to_server(
             req_opt_str(params, "server_id").map(ToString::to_string),
         )
         .await

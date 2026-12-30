@@ -18,16 +18,19 @@ function toServer(draft: SshServerDraft): SshServer {
     codex_home: draft.codex_home?.trim() || '~/.codex',
     antigravity_home: draft.antigravity_home?.trim() || '~/.gemini',
     workbuddy_home: draft.workbuddy_home?.trim() || '',
+    workbuddy_ai_home: draft.workbuddy_ai_home?.trim() || '',
     auth: draft.auth,
     sync_on_codex_switch: draft.sync_on_codex_switch ?? true,
     sync_on_antigravity_switch: draft.sync_on_antigravity_switch ?? false,
     sync_on_workbuddy_switch: draft.sync_on_workbuddy_switch ?? false,
+    sync_on_workbuddy_ai_switch: draft.sync_on_workbuddy_ai_switch ?? false,
     antigravity_account_policy: draft.antigravity_account_policy,
     created_at: 0,
     updated_at: 0,
     last_sync: null,
     last_antigravity_sync: null,
     last_workbuddy_sync: null,
+    last_workbuddy_ai_sync: null,
   };
 }
 
@@ -45,7 +48,7 @@ export async function deleteSshServer(serverId: string): Promise<SshServerList> 
 
 export async function selectSshServer(
   serverId: string | null,
-  platform: 'codex' | 'antigravity' | 'workbuddy' = 'codex',
+  platform: 'codex' | 'antigravity' | 'workbuddy' | 'workbuddy_ai' = 'codex',
 ): Promise<SshServerList> {
   return await invoke('select_ssh_server', { serverId, platform });
 }
@@ -93,6 +96,24 @@ export async function syncWorkbuddyAccountToSshServer(
   accountId: string,
 ): Promise<SshWorkbuddySyncResult> {
   return await invoke('sync_workbuddy_account_to_ssh_server', {
+    serverId,
+    accountId,
+  });
+}
+
+export async function syncCurrentWorkbuddyAiAccountToSshServer(
+  serverId?: string | null,
+): Promise<SshWorkbuddySyncResult> {
+  return await invoke('sync_current_workbuddy_ai_account_to_ssh_server', {
+    serverId: serverId ?? null,
+  });
+}
+
+export async function syncWorkbuddyAiAccountToSshServer(
+  serverId: string,
+  accountId: string,
+): Promise<SshWorkbuddySyncResult> {
+  return await invoke('sync_workbuddy_ai_account_to_ssh_server', {
     serverId,
     accountId,
   });

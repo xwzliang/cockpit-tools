@@ -85,7 +85,7 @@ export interface CodebuddySuiteAccountsPlatformConfig<
   TAccount extends CodebuddySuiteAccountBase,
 > {
   pageClassName: string;
-  quickSettingsType?: "codebuddy_cn" | "workbuddy" | "zcode" | "grok";
+  quickSettingsType?: "codebuddy_cn" | "workbuddy" | "workbuddy_ai" | "zcode" | "grok";
   searchPlaceholderKey: string;
   searchPlaceholderDefault: string;
   flowNotice: {

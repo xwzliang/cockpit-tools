@@ -161,6 +161,7 @@ pub async fn update_workbuddy_ai_account_tags(
 
 #[tauri::command]
 pub async fn switch_workbuddy_ai_account(app: AppHandle, account_id: String) -> Result<(), String> {
+    let id_for_sync = account_id.clone();
     let result = blocking(move || workbuddy_ai_account::switch(&account_id)).await;
     if let Err(err) = &result {
         logger::log_warn(&format!("[WorkBuddy AI] Switch failed: {err}"));
@@ -169,6 +170,12 @@ pub async fn switch_workbuddy_ai_account(app: AppHandle, account_id: String) -> 
                 "app:path_missing",
                 serde_json::json!({ "app": "workbuddy_ai", "retry": { "kind": "default" } }),
             );
+        }
+    } else if let Ok(account) = blocking(move || workbuddy_ai_account::load(&id_for_sync)).await {
+        if let Some(ssh_result) =
+            crate::modules::ssh_server::sync_selected_server_after_workbuddy_ai_switch(&account).await
+        {
+            let _ = app.emit("workbuddy_ai:ssh-sync-result", &ssh_result);
         }
     }
     let _ = crate::modules::tray::update_tray_menu(&app);

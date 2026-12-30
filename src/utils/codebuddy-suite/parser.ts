@@ -98,6 +98,17 @@ export function isProPackage(a: Record<string, unknown>): boolean {
 function normalizeCreditsResource(value: unknown): Record<string, unknown> | null {
   const resource = asRecord(value);
   if (!resource) return null;
+  // WorkBuddy 5.9+ resource API returns PascalCase account rows in data.resources
+  // with CycleCapacity*Precise/Capacity* fields already matching the legacy schema.
+  if (
+    resource.CycleCapacitySizePrecise != null ||
+    resource.CycleCapacitySize != null ||
+    resource.CycleCapacityRemainPrecise != null ||
+    resource.CycleCapacityRemain != null ||
+    (resource.PackageCode != null && resource.Status != null)
+  ) {
+    return resource;
+  }
   const packageCode = resource.commodity_code ?? resource.commodityCode ?? resource.package_code ?? resource.packageCode;
   const packageName = resource.name ?? resource.package_name ?? resource.packageName;
   const total = parseNumeric(resource.total) ?? parseNumeric(resource.limit_num) ?? parseNumeric(resource.limitNum) ?? 0;

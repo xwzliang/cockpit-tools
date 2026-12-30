@@ -66,6 +66,21 @@ pub async fn sync_workbuddy_account_to_ssh_server(
 }
 
 #[tauri::command]
+pub async fn sync_current_workbuddy_ai_account_to_ssh_server(
+    server_id: Option<String>,
+) -> Result<SshWorkbuddySyncResult, String> {
+    ssh_server::sync_current_workbuddy_ai_account_to_server(server_id).await
+}
+
+#[tauri::command]
+pub async fn sync_workbuddy_ai_account_to_ssh_server(
+    server_id: String,
+    account_id: String,
+) -> Result<SshWorkbuddySyncResult, String> {
+    ssh_server::sync_workbuddy_ai_account_to_server_by_id(server_id, account_id).await
+}
+
+#[tauri::command]
 pub fn list_ssh_config_hosts() -> Result<Vec<String>, String> {
     ssh_server::list_ssh_config_hosts()
 }

@@ -7,6 +7,8 @@ pub struct SshServerStore {
     pub selected_antigravity_server_id: Option<String>,
     #[serde(default)]
     pub selected_workbuddy_server_id: Option<String>,
+    #[serde(default)]
+    pub selected_workbuddy_ai_server_id: Option<String>,
     pub selected_server_id: Option<String>,
     pub servers: Vec<SshServer>,
 }
@@ -18,6 +20,7 @@ impl Default for SshServerStore {
             selected_server_id: None,
             selected_antigravity_server_id: None,
             selected_workbuddy_server_id: None,
+            selected_workbuddy_ai_server_id: None,
             servers: Vec::new(),
         }
     }
@@ -63,12 +66,16 @@ pub struct SshServer {
     pub antigravity_home: String,
     #[serde(default = "default_workbuddy_home")]
     pub workbuddy_home: String,
+    #[serde(default = "default_workbuddy_home")]
+    pub workbuddy_ai_home: String,
     pub auth: SshAuthConfig,
     pub sync_on_codex_switch: bool,
     #[serde(default = "default_false")]
     pub sync_on_antigravity_switch: bool,
     #[serde(default = "default_false")]
     pub sync_on_workbuddy_switch: bool,
+    #[serde(default = "default_false")]
+    pub sync_on_workbuddy_ai_switch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_account_policy: Option<AntigravitySshAccountPolicy>,
     pub created_at: i64,
@@ -78,6 +85,8 @@ pub struct SshServer {
     pub last_antigravity_sync: Option<SshAntigravitySyncStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_workbuddy_sync: Option<SshWorkbuddySyncStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_workbuddy_ai_sync: Option<SshWorkbuddySyncStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

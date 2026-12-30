@@ -6,7 +6,7 @@ import { CodexSshServersPanel } from './CodexSshServersPanel';
 
 interface CodexSshSyncModalProps {
   open: boolean;
-  platform?: "codex" | "antigravity";
+  platform?: 'codex' | 'antigravity' | 'workbuddy' | 'workbuddy_ai';
   onClose: () => void;
 }
 
@@ -39,12 +39,16 @@ export function CodexSshSyncModal({ open, onClose, platform = "codex" }: CodexSs
                 {t('codex.ssh.modalTitle', 'SSH 同步配置')}
               </h2>
               <p className="codex-ssh-sync-modal__subtitle">
-                {t(
-                  platform === 'antigravity' ? 'antigravity.ssh.modalPolicyHint' : 'codex.ssh.modalHint',
-                  platform === 'antigravity'
-                    ? 'Choose whether each remote host follows the local account or rotates independently. Exclude accounts to reserve them for another machine.'
-                    : '为需要同步的每台 SSH 主机开启「切号后自动同步」。所有开启的主机都会接收当前账号。',
-                )}
+                {platform === 'workbuddy'
+                  ? '配置 WorkBuddy 切号后自动同步的 SSH 主机（支持 Windows / Linux / macOS）。'
+                  : platform === 'workbuddy_ai'
+                    ? '配置 WorkBuddy AI 切号后自动同步的 SSH 主机（支持 Windows PowerShell 加密回写与重启）。'
+                    : t(
+                        platform === 'antigravity' ? 'antigravity.ssh.modalPolicyHint' : 'codex.ssh.modalHint',
+                        platform === 'antigravity'
+                          ? 'Choose whether each remote host follows the local account or rotates independently. Exclude accounts to reserve them for another machine.'
+                          : '为需要同步的每台 SSH 主机开启「切号后自动同步」。所有开启的主机都会接收当前账号。',
+                      )}
               </p>
             </div>
           </div>

@@ -114,3 +114,29 @@ test('keeps unknown official package name and numeric cycle reset time', () => {
   assert.equal(model.resources[0].packageName, 'Future Package');
   assert.equal(model.resources[0].refreshAt, 1_800_000_000_000);
 });
+
+test('preserves WorkBuddy 5.9+ PascalCase resource rows inside data.resources', () => {
+  const model = getOfficialQuotaModel(account({
+    code: 0,
+    data: {
+      resources: [{
+        Status: 0,
+        PackageCode: PACKAGE_CODE.freeMonIntl,
+        PackageName: 'Monthly Credits',
+        CycleCapacitySizePrecise: '250',
+        CycleCapacityRemainPrecise: '175',
+        CycleResetTime: '2027-01-01 00:00:00',
+      }],
+      resourceSummary: {
+        IsPaidUser: false,
+        Packages: [],
+      },
+    },
+  }));
+
+  assert.equal(model.resources.length, 1);
+  assert.equal(model.resources[0].packageCode, PACKAGE_CODE.freeMonIntl);
+  assert.equal(model.resources[0].packageName, 'Monthly Credits');
+  assert.equal(model.resources[0].total, 250);
+  assert.equal(model.resources[0].remain, 175);
+});

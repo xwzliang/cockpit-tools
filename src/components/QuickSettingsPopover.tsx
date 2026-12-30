@@ -69,6 +69,7 @@ import {
 } from '../utils/accountsOverviewFilterPersistence';
 import { CodexSshSyncSettingsControl } from './codex/CodexSshSyncSettingsControl';
 import { AntigravitySshSyncSettingsControl } from './AntigravitySshSyncSettingsControl';
+import { WorkbuddySshSyncSettingsControl } from './WorkbuddySshSyncSettingsControl';
 import { CodexContextManagementControl } from './codex/CodexContextManagementControl';
 import { getCodexExperimentalModelErrorMessage } from '../utils/codexExperimentalModel';
 import { CodexExperimentalModelEditor } from './codex/CodexExperimentalModelEditor';
@@ -138,6 +139,11 @@ interface GeneralConfig {
   trae_solo_cn_app_scan_roots: string;
   workbuddy_app_path: string;
   workbuddy_share_sessions_on_switch: boolean;
+  workbuddy_ai_auto_refresh_minutes?: number;
+  workbuddy_ai_app_path?: string;
+  workbuddy_ai_share_sessions_on_switch?: boolean;
+  workbuddy_ai_quota_alert_enabled?: boolean;
+  workbuddy_ai_quota_alert_threshold?: number;
   zed_app_path: string;
   opencode_sync_on_switch: boolean;
   opencode_auth_overwrite_on_switch: boolean;
@@ -222,6 +228,7 @@ export type QuickSettingsType =
   | 'trae_cn'
   | 'trae_solo_cn'
   | 'workbuddy'
+  | 'workbuddy_ai'
   | 'zed';
 
 type AppPathTarget =
@@ -242,6 +249,7 @@ type AppPathTarget =
   | 'trae_cn'
   | 'trae_solo_cn'
   | 'workbuddy'
+  | 'workbuddy_ai'
   | 'zed';
 
 type QuotaAlertEnabledKey =
@@ -261,6 +269,7 @@ type QuotaAlertEnabledKey =
   | 'trae_cn_quota_alert_enabled'
   | 'trae_solo_cn_quota_alert_enabled'
   | 'workbuddy_quota_alert_enabled'
+  | 'workbuddy_ai_quota_alert_enabled'
   | 'zed_quota_alert_enabled';
 type QuotaAlertThresholdKey =
   | 'quota_alert_threshold'
@@ -279,6 +288,7 @@ type QuotaAlertThresholdKey =
   | 'trae_cn_quota_alert_threshold'
   | 'trae_solo_cn_quota_alert_threshold'
   | 'workbuddy_quota_alert_threshold'
+  | 'workbuddy_ai_quota_alert_threshold'
   | 'zed_quota_alert_threshold';
 type CodexWindowThresholdKey =
   | 'codex_auto_switch_primary_threshold'
@@ -329,6 +339,8 @@ const getAppPathKeyForTarget = (target: AppPathTarget): keyof GeneralConfig => {
       return 'trae_solo_cn_app_path';
     case 'workbuddy':
       return 'workbuddy_app_path';
+    case 'workbuddy_ai':
+      return 'workbuddy_ai_app_path';
     case 'zed':
       return 'zed_app_path';
   }
@@ -379,6 +391,8 @@ const getCurrentAccountRefreshPlatformForType = (
       return 'trae_solo_cn';
     case 'workbuddy':
       return 'workbuddy';
+    case 'workbuddy_ai':
+      return 'workbuddy_ai';
     case 'zed':
       return 'zed';
   }
@@ -801,6 +815,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
       case 'trae_cn': return 'trae_cn_auto_refresh_minutes';
       case 'trae_solo_cn': return 'trae_solo_cn_auto_refresh_minutes';
       case 'workbuddy': return 'workbuddy_auto_refresh_minutes';
+      case 'workbuddy_ai': return 'workbuddy_ai_auto_refresh_minutes';
       case 'zed': return 'zed_auto_refresh_minutes';
       default: return 'auto_refresh_minutes';
     }
@@ -978,6 +993,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
           return 'TRAE SOLO CN';
         case 'workbuddy':
           return 'WorkBuddy';
+        case 'workbuddy_ai':
+          return 'WorkBuddy AI';
         case 'zed':
           return 'Zed';
       }
@@ -1053,6 +1070,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'trae_solo_cn_quota_alert_enabled';
       case 'workbuddy':
         return 'workbuddy_quota_alert_enabled';
+      case 'workbuddy_ai':
+        return 'workbuddy_ai_quota_alert_enabled';
       case 'zed':
         return 'zed_quota_alert_enabled';
       default:
@@ -1092,6 +1111,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'trae_solo_cn_quota_alert_threshold';
       case 'workbuddy':
         return 'workbuddy_quota_alert_threshold';
+      case 'workbuddy_ai':
+        return 'workbuddy_ai_quota_alert_threshold';
       case 'zed':
         return 'zed_quota_alert_threshold';
       default:
@@ -1131,6 +1152,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
       case 'trae_solo_cn':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'workbuddy':
+        return t('quickSettings.refreshInterval', '配额自动刷新');
+      case 'workbuddy_ai':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'zed':
         return t('quickSettings.refreshInterval', '配额自动刷新');
@@ -1177,6 +1200,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return config.trae_solo_cn_app_path;
       case 'workbuddy':
         return config.workbuddy_app_path;
+      case 'workbuddy_ai':
+        return config.workbuddy_ai_app_path ?? '';
       case 'zed':
         return config.zed_app_path;
       default:
@@ -1220,6 +1245,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return t('quickSettings.traeSoloCn.appPath', 'TRAE SOLO CN 路径');
       case 'workbuddy':
         return t('quickSettings.workbuddy.appPath', 'WorkBuddy 路径');
+      case 'workbuddy_ai':
+        return t('quickSettings.workbuddyAi.appPath', 'WorkBuddy AI 路径');
       case 'zed':
         return t('quickSettings.zed.appPath', 'Zed 路径');
     }
@@ -1261,6 +1288,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'trae_solo_cn';
       case 'workbuddy':
         return 'workbuddy';
+      case 'workbuddy_ai':
+        return 'workbuddy_ai';
       case 'zed':
         return 'zed';
     }
@@ -2565,7 +2594,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
               </div>
             )}
 
-            {type === 'workbuddy' && (
+            {(type === 'workbuddy' || type === 'workbuddy_ai') && (
               <div className="qs-section">
                 <div className="qs-row qs-row--top">
                   <div className="qs-row-label">
@@ -2576,11 +2605,17 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     <label className="qs-switch">
                       <input
                         type="checkbox"
-                        checked={config.workbuddy_share_sessions_on_switch ?? true}
+                        checked={
+                          type === 'workbuddy_ai'
+                            ? config.workbuddy_ai_share_sessions_on_switch ?? true
+                            : config.workbuddy_share_sessions_on_switch ?? true
+                        }
                         onChange={(event) =>
-                          saveConfig({
-                            workbuddy_share_sessions_on_switch: event.target.checked,
-                          })
+                          saveConfig(
+                            type === 'workbuddy_ai'
+                              ? { workbuddy_ai_share_sessions_on_switch: event.target.checked }
+                              : { workbuddy_share_sessions_on_switch: event.target.checked },
+                          )
                         }
                       />
                       <span className="qs-switch-slider"></span>
@@ -2590,6 +2625,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                 <div className="qs-hint">
                   {t('settings.general.workbuddyShareSessionsOnSwitchDesc')}
                 </div>
+                <WorkbuddySshSyncSettingsControl variant="quick" platform={type} />
               </div>
             )}
 

@@ -32,10 +32,14 @@ interface FormState {
   username: string;
   codexHome: string;
   antigravityHome: string;
+  workbuddyHome: string;
+  workbuddyAiHome: string;
   authKind: 'agent' | 'private_key_file' | 'ssh_config';
   privateKeyPath: string;
   syncOnSwitch: boolean;
   syncOnAntigravitySwitch: boolean;
+  syncOnWorkbuddySwitch: boolean;
+  syncOnWorkbuddyAiSwitch: boolean;
   antigravityAccountPolicy: AntigravitySshAccountPolicy;
 }
 
@@ -46,10 +50,14 @@ const emptyForm: FormState = {
   username: '',
   codexHome: '~/.codex',
   antigravityHome: '~/.gemini',
+  workbuddyHome: '',
+  workbuddyAiHome: '',
   authKind: 'agent',
   privateKeyPath: '',
   syncOnSwitch: true,
   syncOnAntigravitySwitch: false,
+  syncOnWorkbuddySwitch: false,
+  syncOnWorkbuddyAiSwitch: false,
   antigravityAccountPolicy: { mode: 'follow_local', excluded_account_ids: [], quota_threshold: 20 },
 };
 
@@ -62,10 +70,14 @@ function formFromServer(server: SshServer): FormState {
     username: server.username,
     codexHome: server.codex_home || '~/.codex',
     antigravityHome: server.antigravity_home || '~/.gemini',
+    workbuddyHome: server.workbuddy_home || '',
+    workbuddyAiHome: server.workbuddy_ai_home || '',
     authKind: server.auth.kind,
     privateKeyPath: server.auth.kind === 'private_key_file' ? server.auth.path : '',
     syncOnSwitch: server.sync_on_codex_switch,
     syncOnAntigravitySwitch: server.sync_on_antigravity_switch ?? false,
+    syncOnWorkbuddySwitch: server.sync_on_workbuddy_switch ?? false,
+    syncOnWorkbuddyAiSwitch: server.sync_on_workbuddy_ai_switch ?? false,
     antigravityAccountPolicy: server.antigravity_account_policy ?? emptyForm.antigravityAccountPolicy,
   };
 }
@@ -83,9 +95,13 @@ function draftFromForm(form: FormState): SshServerDraft {
     username: form.authKind === 'ssh_config' ? '' : form.username.trim(),
     codex_home: form.codexHome.trim() || '~/.codex',
     antigravity_home: form.antigravityHome.trim() || '~/.gemini',
+    workbuddy_home: form.workbuddyHome.trim(),
+    workbuddy_ai_home: form.workbuddyAiHome.trim(),
     auth,
     sync_on_codex_switch: form.syncOnSwitch,
     sync_on_antigravity_switch: form.syncOnAntigravitySwitch,
+    sync_on_workbuddy_switch: form.syncOnWorkbuddySwitch,
+    sync_on_workbuddy_ai_switch: form.syncOnWorkbuddyAiSwitch,
     antigravity_account_policy: form.antigravityAccountPolicy,
   };
 }
@@ -98,7 +114,7 @@ function formatSyncTime(timestamp?: number) {
 interface CodexSshServersPanelProps {
   /** 嵌入设置弹框时隐藏顶部大标题区 */
   embedded?: boolean;
-  platform?: "codex" | "antigravity";
+  platform?: 'codex' | 'antigravity' | 'workbuddy' | 'workbuddy_ai';
 }
 
 export function CodexSshServersPanel({ embedded = false, platform = "codex" }: CodexSshServersPanelProps) {
@@ -116,6 +132,8 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
     servers,
     selectedServerId: codexSelectedId,
     selectedAntigravityServerId,
+    selectedWorkbuddyServerId,
+    selectedWorkbuddyAiServerId,
     loading,
     error,
     lastSyncResult,
@@ -126,11 +144,26 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
     testConnection,
     syncNow,
     syncAntigravityNow,
+    syncWorkbuddyNow,
+    syncWorkbuddyAiNow,
     applySyncResult,
   } = useSshServerStore();
-  const selectedServerId = platform === "antigravity" ? selectedAntigravityServerId : codexSelectedId;
+  const selectedServerId =
+    platform === 'antigravity'
+      ? selectedAntigravityServerId
+      : platform === 'workbuddy'
+        ? selectedWorkbuddyServerId
+        : platform === 'workbuddy_ai'
+          ? selectedWorkbuddyAiServerId
+          : codexSelectedId;
   const selectServer = (id: string | null) => selectPlatformServer(id, platform);
-  const platformEmptyForm = { ...emptyForm, syncOnSwitch: platform === "codex", syncOnAntigravitySwitch: platform === "antigravity" };
+  const platformEmptyForm = {
+    ...emptyForm,
+    syncOnSwitch: platform === 'codex',
+    syncOnAntigravitySwitch: platform === 'antigravity',
+    syncOnWorkbuddySwitch: platform === 'workbuddy',
+    syncOnWorkbuddyAiSwitch: platform === 'workbuddy_ai',
+  };
   const [form, setForm] = useState<FormState>(platformEmptyForm);
   const formRef = useRef<HTMLFormElement>(null);
   const accountPoolRef = useRef<HTMLFieldSetElement>(null);
@@ -208,9 +241,14 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
               server.port === draft.port &&
               server.username === draft.username && server.auth.kind === draft.auth.kind,
           );
-      const autoSync = platform === 'codex'
-        ? draft.sync_on_codex_switch
-        : draft.sync_on_antigravity_switch;
+      const autoSync =
+        platform === 'codex'
+          ? draft.sync_on_codex_switch
+          : platform === 'antigravity'
+            ? draft.sync_on_antigravity_switch
+            : platform === 'workbuddy'
+              ? draft.sync_on_workbuddy_switch
+              : draft.sync_on_workbuddy_ai_switch;
       if (matched && autoSync) {
         await selectServer(matched.id);
       }
@@ -273,6 +311,27 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
         text: result.verified
           ? t('antigravity.ssh.syncVerified', 'Antigravity SSH 已校验同步成功')
           : result.error ?? t('antigravity.ssh.syncFailed', 'Antigravity SSH 同步失败'),
+      });
+    } catch (err) {
+      setLocalMessage({ kind: 'error', text: String(err) });
+    } finally {
+      setBusyServerId(null);
+    }
+  };
+
+  const handleSyncWorkbuddy = async (serverId?: string, ai = false) => {
+    setBusyServerId(serverId ?? selectedServerId);
+    setLocalMessage(null);
+    try {
+      const result = ai
+        ? await syncWorkbuddyAiNow(serverId)
+        : await syncWorkbuddyNow(serverId);
+      const label = ai ? 'WorkBuddy AI' : 'WorkBuddy';
+      setLocalMessage({
+        kind: result.verified ? 'success' : 'warning',
+        text: result.verified
+          ? `${label} SSH 已校验同步成功`
+          : result.error ?? `${label} SSH 同步失败`,
       });
     } catch (err) {
       setLocalMessage({ kind: 'error', text: String(err) });
@@ -538,6 +597,58 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
               </span>
             </label>
 
+            <label className="codex-ssh-panel__switch-card">
+              <span className="codex-ssh-panel__switch-copy">
+                <strong>WorkBuddy 切号后自动同步</strong>
+                <em>保存并选中后，WorkBuddy 切号会推送鉴权（Windows 支持自动加密与重启）</em>
+              </span>
+              <span className="codex-ssh-panel__switch">
+                <input
+                  type="checkbox"
+                  checked={form.syncOnWorkbuddySwitch}
+                  onChange={(event) =>
+                    setForm({ ...form, syncOnWorkbuddySwitch: event.target.checked })
+                  }
+                />
+                <span className="codex-ssh-panel__switch-slider" />
+              </span>
+            </label>
+
+            <label className="codex-ssh-panel__switch-card">
+              <span className="codex-ssh-panel__switch-copy">
+                <strong>WorkBuddy AI 切号后自动同步</strong>
+                <em>保存并选中后，WorkBuddy AI 切号会推送鉴权（Windows 支持自动加密与重启）</em>
+              </span>
+              <span className="codex-ssh-panel__switch">
+                <input
+                  type="checkbox"
+                  checked={form.syncOnWorkbuddyAiSwitch}
+                  onChange={(event) =>
+                    setForm({ ...form, syncOnWorkbuddyAiSwitch: event.target.checked })
+                  }
+                />
+                <span className="codex-ssh-panel__switch-slider" />
+              </span>
+            </label>
+
+            {(platform === 'workbuddy' || platform === 'workbuddy_ai') && (
+              <label className="codex-ssh-panel__field">
+                <span>{platform === 'workbuddy_ai' ? 'WorkBuddy AI 认证目录（可选）' : 'WorkBuddy 认证目录（可选）'}</span>
+                <input
+                  className="form-input"
+                  value={platform === 'workbuddy_ai' ? form.workbuddyAiHome : form.workbuddyHome}
+                  onChange={(event) =>
+                    setForm(
+                      platform === 'workbuddy_ai'
+                        ? { ...form, workbuddyAiHome: event.target.value }
+                        : { ...form, workbuddyHome: event.target.value },
+                    )
+                  }
+                  placeholder="留空自动探测（支持 Windows / Linux / macOS）"
+                />
+              </label>
+            )}
+
             <fieldset ref={accountPoolRef} tabIndex={-1} className="codex-ssh-panel__field">
               <legend>
                 {t('antigravity.ssh.accountPolicy', 'Antigravity accounts on this remote machine')}
@@ -698,6 +809,16 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
                               Antigravity 同步
                             </span>
                           )}
+                          {server.sync_on_workbuddy_switch && (
+                            <span className="codex-ssh-panel__badge codex-ssh-panel__badge--soft">
+                              WorkBuddy 同步
+                            </span>
+                          )}
+                          {server.sync_on_workbuddy_ai_switch && (
+                            <span className="codex-ssh-panel__badge codex-ssh-panel__badge--soft">
+                              WorkBuddy AI 同步
+                            </span>
+                          )}
                         </div>
                         <div className="codex-ssh-panel__item-meta">
                           <code>
@@ -742,6 +863,30 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
                               })
                             : server.last_antigravity_sync.error ??
                               t('antigravity.ssh.syncFailed', 'SSH 同步失败')}
+                        </div>
+                      )}
+                      {server.last_workbuddy_sync && (
+                        <div
+                          className={`codex-ssh-panel__sync-status${
+                            server.last_workbuddy_sync.verified ? ' is-ok' : ' is-fail'
+                          }`}
+                        >
+                          <span style={{ opacity: 0.75, marginRight: 4 }}>[WorkBuddy]</span>
+                          {server.last_workbuddy_sync.verified
+                            ? `已同步 ${server.last_workbuddy_sync.account_email} · ${formatSyncTime(server.last_workbuddy_sync.synced_at)}`
+                            : server.last_workbuddy_sync.error ?? 'SSH 同步失败'}
+                        </div>
+                      )}
+                      {server.last_workbuddy_ai_sync && (
+                        <div
+                          className={`codex-ssh-panel__sync-status${
+                            server.last_workbuddy_ai_sync.verified ? ' is-ok' : ' is-fail'
+                          }`}
+                        >
+                          <span style={{ opacity: 0.75, marginRight: 4 }}>[WorkBuddy AI]</span>
+                          {server.last_workbuddy_ai_sync.verified
+                            ? `已同步 ${server.last_workbuddy_ai_sync.account_email} · ${formatSyncTime(server.last_workbuddy_ai_sync.synced_at)}`
+                            : server.last_workbuddy_ai_sync.error ?? 'SSH 同步失败'}
                         </div>
                       )}
                     </div>
@@ -792,6 +937,28 @@ export function CodexSshServersPanel({ embedded = false, platform = "codex" }: C
                       <KeyRound size={14} />
                       <span>{t('antigravity.ssh.syncAntigravityShort', '同步 Antigravity')}</span>
                     </button>
+                    {(platform === 'workbuddy' || server.sync_on_workbuddy_switch) && (
+                      <button
+                        className="btn btn-secondary"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSyncWorkbuddy(server.id, false)}
+                      >
+                        <KeyRound size={14} />
+                        <span>同步 WorkBuddy</span>
+                      </button>
+                    )}
+                    {(platform === 'workbuddy_ai' || server.sync_on_workbuddy_ai_switch) && (
+                      <button
+                        className="btn btn-secondary"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSyncWorkbuddy(server.id, true)}
+                      >
+                        <KeyRound size={14} />
+                        <span>同步 WorkBuddy AI</span>
+                      </button>
+                    )}
                     <button
                       className="btn btn-secondary codex-ssh-panel__account-pool"
                       type="button"

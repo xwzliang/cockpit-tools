@@ -61,22 +61,26 @@ export interface SshServer {
   codex_home: string;
   antigravity_home: string;
   workbuddy_home?: string;
+  workbuddy_ai_home?: string;
   auth: SshAuthConfig;
   sync_on_codex_switch: boolean;
   sync_on_antigravity_switch: boolean;
   sync_on_workbuddy_switch?: boolean;
+  sync_on_workbuddy_ai_switch?: boolean;
   antigravity_account_policy?: AntigravitySshAccountPolicy;
   created_at: number;
   updated_at: number;
   last_sync: SshCodexSyncStatus | null;
   last_antigravity_sync?: SshAntigravitySyncStatus | null;
   last_workbuddy_sync?: SshWorkbuddySyncStatus | null;
+  last_workbuddy_ai_sync?: SshWorkbuddySyncStatus | null;
 }
 
 export interface SshServerList {
   selected_server_id: string | null;
   selected_antigravity_server_id: string | null;
   selected_workbuddy_server_id?: string | null;
+  selected_workbuddy_ai_server_id?: string | null;
   servers: SshServer[];
 }
 
@@ -89,9 +93,11 @@ export interface SshServerDraft {
   codex_home?: string;
   antigravity_home?: string;
   workbuddy_home?: string;
+  workbuddy_ai_home?: string;
   auth: SshAuthConfig;
   sync_on_codex_switch?: boolean;
   sync_on_antigravity_switch?: boolean;
   sync_on_workbuddy_switch?: boolean;
+  sync_on_workbuddy_ai_switch?: boolean;
   antigravity_account_policy?: AntigravitySshAccountPolicy;
 }

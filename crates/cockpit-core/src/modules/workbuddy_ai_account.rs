@@ -218,6 +218,18 @@ pub fn update_quota(
     }
     match result {
         Ok(value) => {
+            if let Some(summary) = value.pointer("/data/resourceSummary") {
+                if let Some(pkg_name) = summary
+                    .get("SubscriptionPackageName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    account.plan_type = Some(pkg_name.to_string());
+                } else if let Some(is_paid) = summary.get("IsPaidUser").and_then(Value::as_bool) {
+                    account.plan_type = Some(if is_paid { "PRO" } else { "FREE" }.to_string());
+                }
+            }
             account.quota_raw = Some(json!({"userResource": value}));
             account.usage_updated_at = Some(chrono::Utc::now().timestamp_millis());
             account.quota_query_last_error = None;

@@ -17,9 +17,38 @@ import {
 const WORKBUDDY_AI_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.workbuddy_ai.flow_notice_collapsed';
 const WORKBUDDY_AI_CURRENT_ACCOUNT_ID_KEY = 'agtools.workbuddy_ai.current_account_id';
 
+function readWorkbuddyAiSummary(account: WorkbuddyAccount): {
+  remain: number;
+  total: number;
+  badge: string | null;
+} | null {
+  const qr = account.quota_raw as Record<string, unknown> | undefined;
+  const userResource = qr?.userResource as Record<string, unknown> | undefined;
+  const data = userResource?.data as Record<string, unknown> | undefined;
+  const summary = data?.resourceSummary as Record<string, unknown> | undefined;
+  if (!summary) return null;
+  const pkgs = Array.isArray(summary.Packages) ? summary.Packages : [];
+  let remain = 0;
+  let total = 0;
+  for (const item of pkgs) {
+    const rec = item as Record<string, unknown>;
+    const r = Number(rec.CycleRemainCapacity ?? 0);
+    const t = Number(rec.CycleTotalCapacity ?? 0);
+    if (Number.isFinite(r)) remain += r;
+    if (Number.isFinite(t)) total += t;
+  }
+  const subName =
+    typeof summary.SubscriptionPackageName === 'string' && summary.SubscriptionPackageName.trim()
+      ? summary.SubscriptionPackageName.trim().toUpperCase()
+      : null;
+  const badge =
+    subName ?? (summary.IsPaidUser === true ? 'PRO' : summary.IsPaidUser === false ? 'FREE' : null);
+  return { remain, total, badge };
+}
+
 const workbuddyAiPlatformConfig: CodebuddySuiteAccountsPlatformConfig<WorkbuddyAccount> = {
   pageClassName: 'workbuddy-accounts-page',
-  quickSettingsType: 'workbuddy',
+  quickSettingsType: 'workbuddy_ai',
   searchPlaceholderKey: 'workbuddyAi.search',
   searchPlaceholderDefault: 'Search WorkBuddy AI accounts...',
   flowNotice: {
@@ -61,10 +90,11 @@ const workbuddyAiPlatformConfig: CodebuddySuiteAccountsPlatformConfig<WorkbuddyA
   importLocalClientKey: 'workbuddyAi.importClient',
   importLocalClientDefault: 'Import from local WorkBuddy AI',
   getDisplayEmail: (account) => getWorkbuddyAccountDisplayEmail(account),
-  getPlanBadge: (account) => getWorkbuddyPlanBadge(account),
+  getPlanBadge: (account) => readWorkbuddyAiSummary(account)?.badge ?? getWorkbuddyPlanBadge(account),
   getUsage: (account) => getWorkbuddyUsage(account),
   getQuotaGroups: (account, t) => getWorkbuddyQuotaCategoryGroups(account, t),
-  hasQuotaData: (_account, groups) => groups.some((g) => g.items.length > 0),
+  hasQuotaData: (account, groups) =>
+    Boolean(readWorkbuddyAiSummary(account)) || groups.some((g) => g.items.length > 0),
   usagePrefix: 'workbuddy',
   quotaPrefix: 'workbuddy',
   tableUsageClassName: 'workbuddy-table-usage',
