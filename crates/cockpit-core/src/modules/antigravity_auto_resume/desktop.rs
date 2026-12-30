@@ -1,16 +1,5 @@
 use super::*;
-use std::ffi::{c_char, c_void, CString};
-
-unsafe extern "C" {
-    fn cockpit_resume_antigravity_desktop(
-        thread: *const c_char,
-        title: *const c_char,
-        message: *const c_char,
-        prefer_retry: bool,
-        context: *const c_void,
-        eligible: extern "C" fn(*const c_void) -> bool,
-    ) -> i32;
-}
+use std::ffi::{c_void, CString};
 
 struct Attempt<'a> {
     task: &'a InterruptedAntigravityTask,
@@ -56,8 +45,13 @@ pub(super) fn resume(
     let thread = CString::new(id.to_string()).unwrap();
     let title = CString::new(task.title.as_str()).map_err(|_| "Invalid conversation title")?;
     let message = CString::new(prompt).map_err(|_| "Invalid recovery prompt")?;
+    let Some(resume_fn) = crate::core_hooks::antigravity_desktop_resume_fn() else {
+        return Err(
+            "Antigravity desktop recovery requires the running macOS Cockpit Tools GUI app.".into(),
+        );
+    };
     let code = unsafe {
-        cockpit_resume_antigravity_desktop(
+        resume_fn(
             thread.as_ptr(),
             title.as_ptr(),
             message.as_ptr(),

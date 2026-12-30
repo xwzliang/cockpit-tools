@@ -140,3 +140,48 @@ pub fn core_hooks() -> Arc<dyn CoreHooks> {
         .cloned()
         .unwrap_or_else(|| Arc::new(NoopCoreHooks))
 }
+
+#[cfg(target_os = "macos")]
+pub type AntigravityDesktopResumeFn = unsafe extern "C" fn(
+    thread: *const std::ffi::c_char,
+    title: *const std::ffi::c_char,
+    message: *const std::ffi::c_char,
+    prefer_retry: bool,
+    context: *const std::ffi::c_void,
+    eligible: extern "C" fn(*const std::ffi::c_void) -> bool,
+) -> i32;
+
+#[cfg(target_os = "macos")]
+pub type CodexDesktopResumeFn = unsafe extern "C" fn(
+    pid: i32,
+    thread: *const std::ffi::c_char,
+    prompt: *const std::ffi::c_char,
+    previous_draft: *const std::ffi::c_char,
+    context: *const std::ffi::c_void,
+    still_eligible: extern "C" fn(*const std::ffi::c_void) -> bool,
+) -> i32;
+
+#[cfg(target_os = "macos")]
+static ANTIGRAVITY_DESKTOP_RESUME_FN: OnceLock<AntigravityDesktopResumeFn> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static CODEX_DESKTOP_RESUME_FN: OnceLock<CodexDesktopResumeFn> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub fn register_antigravity_desktop_resume_fn(f: AntigravityDesktopResumeFn) {
+    let _ = ANTIGRAVITY_DESKTOP_RESUME_FN.set(f);
+}
+
+#[cfg(target_os = "macos")]
+pub fn antigravity_desktop_resume_fn() -> Option<AntigravityDesktopResumeFn> {
+    ANTIGRAVITY_DESKTOP_RESUME_FN.get().copied()
+}
+
+#[cfg(target_os = "macos")]
+pub fn register_codex_desktop_resume_fn(f: CodexDesktopResumeFn) {
+    let _ = CODEX_DESKTOP_RESUME_FN.set(f);
+}
+
+#[cfg(target_os = "macos")]
+pub fn codex_desktop_resume_fn() -> Option<CodexDesktopResumeFn> {
+    CODEX_DESKTOP_RESUME_FN.get().copied()
+}

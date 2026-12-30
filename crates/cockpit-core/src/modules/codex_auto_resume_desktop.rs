@@ -1,20 +1,9 @@
 // The desktop may use a private stdio app-server. Route through its normal
 // chat composer only when its process actually holds this thread's writer.
 use super::*;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_void, CString};
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-unsafe extern "C" {
-    fn cockpit_resume_codex_desktop(
-        pid: i32,
-        thread: *const c_char,
-        prompt: *const c_char,
-        previous_draft: *const c_char,
-        context: *const c_void,
-        still_eligible: extern "C" fn(*const c_void) -> bool,
-    ) -> i32;
-}
 
 fn desktop_owner(lock: &Path) -> Option<i32> {
     let output = Command::new("/usr/sbin/lsof").args(["-nP", "-t"]).arg(lock).output().ok()?;
@@ -152,8 +141,13 @@ pub(super) fn resume(task: InterruptedCodexTask, prompt: String, token: Option<u
     logger::log_info(&format!("[CodexAutoResume] Routing {id} to desktop writer (pid={pid})"));
     let prior_draft = previous_auto_draft(&attempt);
     let previous = prior_draft.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
+    let Some(resume_fn) = crate::core_hooks::codex_desktop_resume_fn() else {
+        return Err(
+            "Codex desktop recovery requires the running macOS Cockpit Tools GUI app.".into(),
+        );
+    };
     let outcome = unsafe {
-        cockpit_resume_codex_desktop(pid, thread.as_ptr(), text.as_ptr(), previous, context, still_eligible)
+        resume_fn(pid, thread.as_ptr(), text.as_ptr(), previous, context, still_eligible)
     };
     match outcome {
         0 => {}

@@ -327,3 +327,32 @@ impl cockpit_core::core_hooks::CoreHooks for TauriCoreHooks {
         })
     }
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn cockpit_resume_antigravity_desktop(
+        thread: *const std::ffi::c_char,
+        title: *const std::ffi::c_char,
+        message: *const std::ffi::c_char,
+        prefer_retry: bool,
+        context: *const std::ffi::c_void,
+        eligible: extern "C" fn(*const std::ffi::c_void) -> bool,
+    ) -> i32;
+
+    fn cockpit_resume_codex_desktop(
+        pid: i32,
+        thread: *const std::ffi::c_char,
+        prompt: *const std::ffi::c_char,
+        previous_draft: *const std::ffi::c_char,
+        context: *const std::ffi::c_void,
+        still_eligible: extern "C" fn(*const std::ffi::c_void) -> bool,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub fn register_macos_desktop_resume_hooks() {
+    cockpit_core::core_hooks::register_antigravity_desktop_resume_fn(
+        cockpit_resume_antigravity_desktop,
+    );
+    cockpit_core::core_hooks::register_codex_desktop_resume_fn(cockpit_resume_codex_desktop);
+}

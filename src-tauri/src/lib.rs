@@ -389,6 +389,8 @@ pub fn run() {
             cockpit_core::core_hooks::init_core_hooks(std::sync::Arc::new(
                 host_runtime::TauriCoreHooks::new(app.handle().clone()),
             ));
+            #[cfg(target_os = "macos")]
+            host_runtime::register_macos_desktop_resume_hooks();
             modules::renderer_recovery::start(app.handle());
 
             if let Err(err) = modules::app_lifecycle::install_system_shutdown_listener() {
