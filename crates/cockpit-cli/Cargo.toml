@@ -20,7 +20,7 @@ default = []
 qr = []
 
 [dependencies]
-cockpit-core = { path = "../cockpit-core", features = ["legacy-fork"] }
+cockpit-core = { path = "../cockpit-core" }
 clap = { version = "4.5", features = ["derive", "env"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -4,7 +4,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::Emitter;
 
 use crate::models::codebuddy::{
     CodebuddyAccount, CodebuddyAccountIndex, CodebuddyOAuthCompletePayload,
@@ -75,13 +74,36 @@ pub fn load_account(account_id: &str) -> Option<CodebuddyAccount> {
         return None;
     }
     let content = fs::read_to_string(&account_path).ok()?;
-    crate::modules::atomic_write::parse_json_with_auto_restore(&account_path, &content).ok()
+    match crate::modules::secure_account_storage::deserialize_account_file::<CodebuddyAccount>(
+        &account_path,
+        &content,
+    ) {
+        Ok((account, needs_rotation)) => {
+            if needs_rotation {
+                let account_for_rewrite = account.clone();
+                crate::modules::deferred_account_rewrite::schedule_account_rewrite_if_unchanged(
+                    "codebuddy",
+                    account_for_rewrite.id.clone(),
+                    account_path.clone(),
+                    content.as_bytes(),
+                    move || {
+                        crate::modules::secure_account_storage::serialize_account_file(
+                            "codebuddy",
+                            &account_for_rewrite,
+                        )
+                    },
+                );
+            }
+            Some(account)
+        }
+        Err(_) => None,
+    }
 }
 
 fn save_account_file(account: &CodebuddyAccount) -> Result<(), String> {
     let path = resolve_account_file_path(account.id.as_str())?;
     let content =
-        serde_json::to_string_pretty(account).map_err(|e| format!("序列化账号失败: {}", e))?;
+        crate::modules::secure_account_storage::serialize_account_file("codebuddy", account)?;
     crate::modules::atomic_write::write_string_atomic(&path, &content)
         .map_err(|e| format!("保存账号失败: {}", e))
 }
@@ -89,7 +111,8 @@ fn save_account_file(account: &CodebuddyAccount) -> Result<(), String> {
 fn delete_account_file(account_id: &str) -> Result<(), String> {
     let path = resolve_account_file_path(account_id)?;
     if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("删除账号文件失败: {}", e))?;
+        crate::modules::atomic_write::remove_file_locked(&path)
+            .map_err(|e| format!("删除账号文件失败: {}", e))?;
     }
     Ok(())
 }
@@ -517,18 +540,43 @@ fn normalize_account_index(index: &mut CodebuddyAccountIndex) -> Vec<CodebuddyAc
 
 pub fn list_accounts() -> Vec<CodebuddyAccount> {
     let mut index = load_account_index();
+    let had_index_accounts = !index.accounts.is_empty();
+    let index_before_normalize = serde_json::to_vec(&index).ok();
     let accounts = normalize_account_index(&mut index);
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
+    if had_index_accounts && accounts.is_empty() {
+        logger::log_warn(
+            "[CodeBuddy Account] 账号索引中存在账号，但详情文件均无法读取，已跳过空索引写回",
+        );
+        return accounts;
+    }
+    let index_changed = index_before_normalize
+        .as_ref()
+        .map(|before| Some(before.as_slice()) != serde_json::to_vec(&index).ok().as_deref())
+        .unwrap_or(true);
+    if index_changed {
+        if let Err(err) = save_account_index(&index) {
+            logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
+        }
     }
     accounts
 }
 
 pub fn list_accounts_checked() -> Result<Vec<CodebuddyAccount>, String> {
     let mut index = load_account_index_checked()?;
+    let had_index_accounts = !index.accounts.is_empty();
+    let index_before_normalize = serde_json::to_vec(&index).ok();
     let accounts = normalize_account_index(&mut index);
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
+    if had_index_accounts && accounts.is_empty() {
+        return Err("CodeBuddy 账号索引中存在账号，但详情文件均无法读取；已保留前端缓存，请从账号备份或本地账号文件恢复。".to_string());
+    }
+    let index_changed = index_before_normalize
+        .as_ref()
+        .map(|before| Some(before.as_slice()) != serde_json::to_vec(&index).ok().as_deref())
+        .unwrap_or(true);
+    if index_changed {
+        if let Err(err) = save_account_index(&index) {
+            logger::log_warn(&format!("[CodeBuddy Account] 保存账号索引失败: {}", err));
+        }
     }
     Ok(accounts)
 }
@@ -1279,6 +1327,79 @@ pub fn import_payload_from_local() -> Result<Option<CodebuddyOAuthCompletePayloa
     Ok(Some(payload))
 }
 
+fn build_default_client_session_json(account: &CodebuddyAccount) -> String {
+    let uid = account.uid.as_deref().unwrap_or("");
+    let nickname = account.nickname.as_deref().unwrap_or("");
+    let enterprise_id = account.enterprise_id.as_deref().unwrap_or("");
+    let enterprise_name = account.enterprise_name.as_deref().unwrap_or("");
+    let domain = account.domain.as_deref().unwrap_or("");
+    let refresh_token = account.refresh_token.as_deref().unwrap_or("");
+    let expires_at = account.expires_at.unwrap_or(0);
+
+    serde_json::json!({
+        "id": "Tencent-Cloud.genie-ide",
+        "token": account.access_token,
+        "refreshToken": refresh_token,
+        "expiresAt": expires_at,
+        "domain": domain,
+        "accessToken": format!("{}+{}", uid, account.access_token),
+        "converted": true,
+        "account": {
+            "id": uid,
+            "uid": uid,
+            "label": nickname,
+            "nickname": nickname,
+            "enterpriseId": enterprise_id,
+            "enterpriseName": enterprise_name,
+            "pluginEnabled": true,
+            "lastLogin": true,
+        },
+        "auth": {
+            "accessToken": account.access_token,
+            "refreshToken": refresh_token,
+            "tokenType": account.token_type.as_deref().unwrap_or("Bearer"),
+            "domain": domain,
+            "expiresAt": expires_at,
+            "expiresIn": expires_at,
+            "refreshExpiresIn": 0,
+            "refreshExpiresAt": 0,
+            "lastRefreshTime": chrono::Utc::now().timestamp_millis(),
+        }
+    })
+    .to_string()
+}
+
+pub fn sync_account_to_default_client(account_id: &str) -> Result<(), String> {
+    let account =
+        load_account(account_id).ok_or_else(|| format!("CodeBuddy 账号不存在: {}", account_id))?;
+    let state_db = get_default_codebuddy_state_db_path()
+        .ok_or_else(|| "无法定位默认 CodeBuddy state.vscdb 路径".to_string())?;
+    if !state_db.exists() {
+        return Err(format!(
+            "未找到默认 CodeBuddy state.vscdb: {}",
+            state_db.display()
+        ));
+    }
+
+    let secret_key =
+        r#"{"extensionId":"tencent-cloud.coding-copilot","key":"planning-genie.new.accessToken"}"#;
+    let db_key = format!("secret://{}", secret_key);
+    let session_json = build_default_client_session_json(&account);
+    crate::modules::vscode_inject::inject_secret_to_state_db_for_codebuddy(
+        &state_db,
+        &db_key,
+        &session_json,
+    )?;
+    Ok(())
+}
+
+pub fn resolve_current_account_id(accounts: &[CodebuddyAccount]) -> Option<String> {
+    crate::modules::provider_current_state::resolve_existing_current_account_id(
+        "codebuddy",
+        accounts.iter().map(|account| account.id.as_str()),
+    )
+}
+
 pub fn run_quota_alert_if_needed() -> Result<(), String> {
     let config = crate::modules::config::get_user_config();
     if !config.codebuddy_quota_alert_enabled {
@@ -1310,23 +1431,21 @@ pub fn run_quota_alert_if_needed() -> Result<(), String> {
 
         if should_alert {
             last_sent.insert(cooldown_key, now);
-            if let Some(app) = crate::get_app_handle() {
-                let msg = account
-                    .dosage_notify_zh
-                    .as_deref()
-                    .or(account.dosage_notify_en.as_deref())
-                    .unwrap_or("配额即将耗尽");
+            let msg = account
+                .dosage_notify_zh
+                .as_deref()
+                .or(account.dosage_notify_en.as_deref())
+                .unwrap_or("配额即将耗尽");
 
-                let _ = app.emit(
-                    "quota:alert",
-                    serde_json::json!({
-                        "platform": "codebuddy",
-                        "accountId": account.id,
-                        "email": account.email,
-                        "message": msg,
-                    }),
-                );
-            }
+            crate::host_runtime::emit(
+                "quota:alert",
+                &serde_json::json!({
+                    "platform": "codebuddy",
+                    "accountId": account.id,
+                    "email": account.email,
+                    "message": msg,
+                }),
+            );
         }
     }
 

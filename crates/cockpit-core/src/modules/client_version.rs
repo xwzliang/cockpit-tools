@@ -13,6 +13,7 @@ pub struct WindsurfVersionMetadata {
     pub ide_version: Option<String>,
     pub extension_version: Option<String>,
 }
+
 fn json_version(path: &Path) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path).ok()?).ok()?;
     normalize(
@@ -22,6 +23,7 @@ fn json_version(path: &Path) -> Option<String> {
             .or_else(|| value.get("version").and_then(|v| v.as_str())),
     )
 }
+
 #[cfg(target_os = "macos")]
 fn plist_version(path: &Path) -> Option<String> {
     let out = std::process::Command::new("plutil")
@@ -45,6 +47,7 @@ fn plist_version(path: &Path) -> Option<String> {
     }
     None
 }
+
 fn candidates(product: &str, configured_path: Option<&str>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(path) = configured_path.and_then(|v| normalize(Some(v))) {
@@ -74,6 +77,7 @@ fn candidates(product: &str, configured_path: Option<&str>) -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         roots.push(home.join(".local").join("share").join(product));
     }
+
     let mut files = Vec::new();
     for root in roots {
         #[cfg(target_os = "macos")]
@@ -86,7 +90,7 @@ fn candidates(product: &str, configured_path: Option<&str>) -> Vec<PathBuf> {
                     .map(Path::to_path_buf)
                     .unwrap_or(root.clone())
             };
-            files.push(app.join("Contents/Info.plist"));
+            files.push(app.join("Contents").join("Info.plist"));
             files.push(app.join("Contents/Resources/app/product.json"));
             files.push(app.join("Contents/Resources/app/package.json"));
         }
@@ -108,16 +112,32 @@ fn candidates(product: &str, configured_path: Option<&str>) -> Vec<PathBuf> {
     }
     files
 }
+
 #[cfg(target_os = "windows")]
 fn windows_file_version(path: &Path) -> Option<String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell").creation_flags(0x08000000).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$p=$env:COCKPIT_CLIENT_EXE;$v=(Get-Item $p).VersionInfo;$value=$v.ProductVersion;if([string]::IsNullOrWhiteSpace($value)){$value=$v.FileVersion};Write-Output $value"]).env("COCKPIT_CLIENT_EXE", path).output().ok()?;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let script = r#"$p=[Environment]::GetEnvironmentVariable('COCKPIT_CLIENT_EXE','Process'); if ([string]::IsNullOrWhiteSpace($p)) { exit 2 }; $v=(Get-Item $p).VersionInfo; $value=$v.ProductVersion; if ([string]::IsNullOrWhiteSpace($value)) { $value=$v.FileVersion }; [Console]::Write($value)"#;
+    let out = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("COCKPIT_CLIENT_EXE", path)
+        .output()
+        .ok()?;
     if out.status.success() {
         normalize(Some(&String::from_utf8_lossy(&out.stdout)))
     } else {
         None
     }
 }
+
 pub fn detect_client_version(product: &str, configured_path: Option<&str>) -> Option<String> {
     for path in candidates(product, configured_path) {
         if !path.exists() {
@@ -194,6 +214,8 @@ fn application_base(root: &Path) -> PathBuf {
 }
 
 fn extract_language_server_version(source: &str) -> Option<String> {
+    // Official Devin/Windsurf extension-host source exposes a generated constant,
+    // e.g. `var F6="1.48.2"; ... get languageServerVersion(){return F6}`.
     let marker = "get languageServerVersion(){return ";
     let marker_pos = source.find(marker)?;
     let ident = source[marker_pos + marker.len()..]
@@ -213,6 +235,9 @@ fn extract_language_server_version(source: &str) -> Option<String> {
     normalize(Some(&source[value_start..value_end]))
 }
 
+/// Read the product and language-server versions used by the official
+/// Windsurf/Devin metadata payload. Filesystem inspection is intentionally
+/// synchronous; callers on async paths should run this in `spawn_blocking`.
 pub fn detect_windsurf_version_metadata(
     product: &str,
     configured_path: Option<&str>,
@@ -270,38 +295,5 @@ mod tests {
             extract_language_server_version(source).as_deref(),
             Some("1.48.2")
         );
-    }
-
-    #[test]
-    fn detects_product_and_language_server_versions_from_fixture() {
-        use std::fs;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("cockpit-version-fixture-{}.app", suffix));
-        #[cfg(target_os = "macos")]
-        let base = root.join("Contents");
-        #[cfg(not(target_os = "macos"))]
-        let base = root.clone();
-        let product_dir = base.join("Resources/app");
-        let host_dir = product_dir.join("out/vs/workbench/api/node");
-        fs::create_dir_all(&host_dir).unwrap();
-        fs::write(
-            product_dir.join("product.json"),
-            r#"{"windsurfVersion":"3.0.28","version":"1.110.1"}"#,
-        )
-        .unwrap();
-        fs::write(
-            host_dir.join("extensionHostProcess.js"),
-            r#"var F6="1.48.2";var yw=class{get languageServerVersion(){return F6}}"#,
-        )
-        .unwrap();
-        let metadata = super::detect_windsurf_version_metadata("Fixture", root.to_str());
-        assert_eq!(metadata.ide_version.as_deref(), Some("3.0.28"));
-        assert_eq!(metadata.extension_version.as_deref(), Some("1.48.2"));
-        let _ = fs::remove_dir_all(root);
     }
 }

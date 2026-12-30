@@ -118,6 +118,7 @@ fn json_f64(value: Option<&Value>) -> Option<f64> {
             .or_else(|| v.as_str()?.trim().parse::<f64>().ok())
     })
 }
+
 fn json_scalar_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
@@ -1243,9 +1244,9 @@ mod tests {
         assert!(user_resource_has_shape(&json!({
             "data": { "Response": { "Data": { "Accounts": [] } } }
         })));
-        assert!(user_resource_has_payload(
-            &json!({ "data": { "data": { "Response": { "Data": { "Accounts": [{}] } } } } })
-        ));
+        assert!(user_resource_has_payload(&json!({
+            "data": { "data": { "Response": { "Data": { "Accounts": [{}] } } } }
+        })));
         assert!(!user_resource_has_shape(&json!({ "data": {} })));
         assert!(!user_resource_has_payload(
             &json!({ "data": { "resources": [] } })
@@ -1294,13 +1295,14 @@ mod tests {
 
     #[test]
     fn accepts_string_enterprise_numbers_and_decorates_login_url() {
-        let wrapped = wrap_enterprise_usage_as_resource(
-            &json!({ "limitNum": "100", "credit": "25", "cycleResetTime": 1_800_000_000 }),
-        )
+        let wrapped = wrap_enterprise_usage_as_resource(&json!({
+            "limitNum": "100", "credit": "25", "cycleResetTime": 1_800_000_000
+        }))
         .unwrap();
         let resource = wrapped.pointer("/data/Response/Data/Accounts/0").unwrap();
         assert_eq!(resource["CycleCapacityRemainPrecise"], "75");
         assert_eq!(resource["CycleResetTime"], "1800000000");
+
         let url = decorate_login_url(
             "https://www.codebuddy.ai/login?state=x",
             Some("4.11.3"),

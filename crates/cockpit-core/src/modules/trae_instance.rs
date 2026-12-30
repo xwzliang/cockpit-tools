@@ -183,10 +183,17 @@ pub fn get_instance_defaults_for_platform(
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    create_instance_for_platform(crate::modules::trae_account::TraePlatformKind::Trae, params)
+}
+
+pub fn create_instance_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    params: CreateInstanceParams,
+) -> Result<InstanceProfile, String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
 
     let name = instance_store::normalize_name(&params.name)?;
     let user_data_dir = params.user_data_dir.trim().to_string();
@@ -229,7 +236,7 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         fs::create_dir_all(&user_dir_path).map_err(|e| format!("创建实例目录失败: {}", e))?;
     } else {
         let source_dir = match params.copy_source_instance_id.as_deref() {
-            Some("__default__") | None => get_default_trae_user_data_dir()?,
+            Some("__default__") | None => get_default_trae_user_data_dir_for_platform(platform)?,
             Some(source_id) => {
                 let source_instance = store
                     .instances
@@ -271,22 +278,31 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         } else {
             params.bind_account_id
         },
+        model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
+        app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
         last_launched_at: None,
         last_pid: None,
     };
 
     store.instances.push(instance.clone());
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(instance)
 }
 
 pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, String> {
+    update_instance_for_platform(crate::modules::trae_account::TraePlatformKind::Trae, params)
+}
+
+pub fn update_instance_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    params: UpdateInstanceParams,
+) -> Result<InstanceProfile, String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     let index = store
         .instances
         .iter()
@@ -317,15 +333,25 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
     }
 
     let updated = instance.clone();
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(updated)
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    delete_instance_for_platform(
+        crate::modules::trae_account::TraePlatformKind::Trae,
+        instance_id,
+    )
+}
+
+pub fn delete_instance_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    instance_id: &str,
+) -> Result<(), String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     let index = store
         .instances
         .iter()
@@ -339,15 +365,27 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
     }
 
     store.instances.remove(index);
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(())
 }
 
 pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<InstanceProfile, String> {
+    update_instance_after_start_for_platform(
+        crate::modules::trae_account::TraePlatformKind::Trae,
+        instance_id,
+        pid,
+    )
+}
+
+pub fn update_instance_after_start_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    instance_id: &str,
+    pid: u32,
+) -> Result<InstanceProfile, String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     let mut updated = None;
     for instance in &mut store.instances {
         if instance.id == instance_id {
@@ -358,15 +396,27 @@ pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(updated)
 }
 
 pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<InstanceProfile, String> {
+    update_instance_pid_for_platform(
+        crate::modules::trae_account::TraePlatformKind::Trae,
+        instance_id,
+        pid,
+    )
+}
+
+pub fn update_instance_pid_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    instance_id: &str,
+    pid: Option<u32>,
+) -> Result<InstanceProfile, String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     let mut updated = None;
     for instance in &mut store.instances {
         if instance.id == instance_id {
@@ -376,31 +426,44 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(updated)
 }
 
 pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, String> {
+    update_default_pid_for_platform(crate::modules::trae_account::TraePlatformKind::Trae, pid)
+}
+
+pub fn update_default_pid_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+    pid: Option<u32>,
+) -> Result<DefaultInstanceSettings, String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    save_instance_store_for_platform(platform, &store)?;
     Ok(updated)
 }
 
 pub fn clear_all_pids() -> Result<(), String> {
+    clear_all_pids_for_platform(crate::modules::trae_account::TraePlatformKind::Trae)
+}
+
+pub fn clear_all_pids_for_platform(
+    platform: crate::modules::trae_account::TraePlatformKind,
+) -> Result<(), String> {
     let _lock = TRAE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    let mut store = load_instance_store_for_platform(platform)?;
     store.default_settings.last_pid = None;
     for instance in &mut store.instances {
         instance.last_pid = None;
     }
-    save_instance_store(&store)
+    save_instance_store_for_platform(platform, &store)
 }
 
 pub fn build_storage_json_path(user_data_dir: &str) -> PathBuf {

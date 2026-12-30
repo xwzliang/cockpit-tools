@@ -32,6 +32,29 @@ pub enum AppError {
     Unknown(String),
 }
 
+impl From<cockpit_core::error::AppError> for AppError {
+    fn from(err: cockpit_core::error::AppError) -> Self {
+        match err {
+            cockpit_core::error::AppError::Database(e) => AppError::Database(e),
+            cockpit_core::error::AppError::Network(e) => AppError::Network(e),
+            cockpit_core::error::AppError::Io(e) => AppError::Io(e),
+            cockpit_core::error::AppError::OAuth(s) => AppError::OAuth(s),
+            cockpit_core::error::AppError::Account(s) => AppError::Account(s),
+            cockpit_core::error::AppError::StoreLock(e) => AppError::Unknown(e.to_string()),
+            cockpit_core::error::AppError::FileCorrupted {
+                file_name,
+                file_path,
+                original_error,
+            } => AppError::FileCorrupted {
+                file_name,
+                file_path,
+                original_error,
+            },
+            cockpit_core::error::AppError::Unknown(s) => AppError::Unknown(s),
+        }
+    }
+}
+
 impl Serialize for AppError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

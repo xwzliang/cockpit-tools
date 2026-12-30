@@ -3,20 +3,14 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum AppError {
-    #[cfg(feature = "legacy-fork")]
     #[error("Database error: {0}")]
     Database(#[from] rusqlite::Error),
 
-    #[cfg(feature = "legacy-fork")]
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-
-    #[cfg(feature = "legacy-fork")]
-    #[error("Tauri error: {0}")]
-    Tauri(#[from] tauri::Error),
 
     #[error("OAuth error: {0}")]
     OAuth(String),

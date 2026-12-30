@@ -76,13 +76,13 @@ pub async fn zcode_oauth_open_window(
     auth_url: String,
     incognito: Option<bool>,
 ) -> Result<(), String> {
-    zcode_oauth::open_oauth_window(&app, &auth_url, incognito.unwrap_or(false))
+    crate::oauth_windows::open_zcode_oauth_window(&app, &auth_url, incognito.unwrap_or(false))
 }
 
 #[tauri::command]
 pub fn zcode_oauth_login_cancel(app: AppHandle, login_id: Option<String>) -> Result<(), String> {
     zcode_oauth::cancel_oauth_login(login_id.as_deref())?;
-    zcode_oauth::close_oauth_window(&app)
+    crate::oauth_windows::close_zcode_oauth_window(&app)
 }
 
 #[tauri::command]

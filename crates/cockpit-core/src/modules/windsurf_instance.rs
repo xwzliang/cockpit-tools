@@ -105,8 +105,53 @@ fn resolve_account_api_key(account: &WindsurfAccount) -> Option<String> {
         })
         .or_else(|| {
             normalize_non_empty_text(Some(account.github_access_token.as_str()))
-                .filter(|token| token.starts_with("sk-ws-"))
+                .filter(|token| token.starts_with("sk-ws-") || token.starts_with("cog_"))
         })
+}
+
+fn is_supported_windsurf_auth_token(token: &str) -> bool {
+    token.starts_with("sk-ws-01-")
+        || token.starts_with("devin-session-token$")
+        || token.starts_with("cog_")
+}
+
+fn account_uses_auth1(account: &WindsurfAccount) -> bool {
+    normalize_non_empty_text(account.windsurf_auth_token.as_deref())
+        .map(|token| token.starts_with("devin-session-token$"))
+        .unwrap_or(false)
+        || normalize_non_empty_text(Some(account.github_access_token.as_str()))
+            .map(|token| token.starts_with("devin-session-token$"))
+            .unwrap_or(false)
+        || pick_string_from_object(
+            account.windsurf_auth_status_raw.as_ref(),
+            &["authMethod", "auth_method"],
+        )
+        .map(|value| value.eq_ignore_ascii_case("auth1"))
+        .unwrap_or(false)
+}
+
+fn resolve_account_session_access_token(account: &WindsurfAccount) -> Option<String> {
+    // Auth1 账号优先注入 devin-session-token$，避免客户端启动后继续走 API key 迁移链路。
+    let session_token = normalize_non_empty_text(account.windsurf_auth_token.as_deref())
+        .filter(|token| token.starts_with("devin-session-token$"))
+        .or_else(|| {
+            normalize_non_empty_text(Some(account.github_access_token.as_str()))
+                .filter(|token| token.starts_with("devin-session-token$"))
+        })
+        .or_else(|| {
+            pick_string_from_object(
+                account.windsurf_auth_status_raw.as_ref(),
+                &["sessionToken", "session_token"],
+            )
+            .filter(|token| token.starts_with("devin-session-token$"))
+        });
+    if session_token.is_some() {
+        return session_token;
+    }
+    if account_uses_auth1(account) {
+        return None;
+    }
+    resolve_account_api_key(account)
 }
 
 fn resolve_account_api_server_url(account: &WindsurfAccount, auth_status: &Value) -> String {
@@ -306,15 +351,43 @@ fn run_command_get_trimmed(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn get_macos_safe_storage_password() -> Result<String, String> {
-    let candidates = [
+fn path_brand_prefers_windsurf(data_root: &Path) -> bool {
+    let text = data_root.to_string_lossy().to_lowercase();
+    text.contains("windsurf") && !text.contains("devin")
+}
+
+#[cfg(target_os = "macos")]
+fn get_macos_safe_storage_password(data_root: &Path) -> Result<String, String> {
+    // Windsurf 重命名为 Devin 后，Keychain 服务名变为 "Devin Safe Storage"。
+    // 本地实测账号字段为 "Devin" / "Devin Key"；旧安装仍可能是 "Windsurf Key"。
+    // 按 profile 目录品牌优先选 keychain，避免双装时用错密钥。
+    let devin_candidates = [
+        ("Devin Safe Storage", Some("Devin")),
+        ("Devin Safe Storage", Some("Devin Key")),
+        ("Devin Safe Storage", Some("devin")),
+        ("Devin Safe Storage", None),
+    ];
+    let windsurf_candidates = [
+        ("Windsurf Safe Storage", Some("Windsurf Key")),
         ("Windsurf Safe Storage", Some("Windsurf")),
         ("Windsurf Safe Storage", Some("windsurf")),
         ("Windsurf Safe Storage", Some("Windsurf Safe Storage")),
         ("Windsurf Safe Storage", None),
     ];
 
-    for (service, account) in candidates {
+    let ordered: Vec<(&str, Option<&str>)> = if path_brand_prefers_windsurf(data_root) {
+        windsurf_candidates
+            .into_iter()
+            .chain(devin_candidates.into_iter())
+            .collect()
+    } else {
+        devin_candidates
+            .into_iter()
+            .chain(windsurf_candidates.into_iter())
+            .collect()
+    };
+
+    for (service, account) in ordered {
         if let Some(account) = account {
             if let Some(password) = run_command_get_trimmed(
                 "security",
@@ -329,7 +402,7 @@ fn get_macos_safe_storage_password() -> Result<String, String> {
         }
     }
 
-    Err("读取 Windsurf Safe Storage 密钥失败".to_string())
+    Err("读取 Devin/Windsurf Safe Storage 密钥失败".to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -348,7 +421,7 @@ fn run_command_get_trimmed(program: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn get_linux_v11_key() -> Option<[u8; 16]> {
-    let app_names = ["windsurf", "Windsurf"];
+    let app_names = ["devin", "Devin", "windsurf", "Windsurf"];
     for app in app_names {
         if let Some(password) =
             run_command_get_trimmed("secret-tool", &["lookup", "application", app])
@@ -366,7 +439,7 @@ fn encrypt_secret_payload(
 ) -> Result<Vec<u8>, String> {
     #[cfg(not(target_os = "linux"))]
     let _ = preferred_prefix;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     let _ = data_root;
 
     #[cfg(target_os = "windows")]
@@ -377,7 +450,7 @@ fn encrypt_secret_payload(
 
     #[cfg(target_os = "macos")]
     {
-        let password = get_macos_safe_storage_password()?;
+        let password = get_macos_safe_storage_password(data_root)?;
         let key = pbkdf2_sha1_key(&password, 1003);
         return encrypt_cbc_prefixed(V10_PREFIX, &key, plaintext);
     }
@@ -421,7 +494,11 @@ fn encode_encrypted_buffer_json(
     .map_err(|e| format!("序列化 Buffer 失败: {}", e))
 }
 
-fn upsert_windsurf_extension_state(conn: &Connection, api_server_url: &str) -> Result<(), String> {
+fn upsert_windsurf_extension_state(
+    conn: &Connection,
+    api_server_url: &str,
+    access_token: &str,
+) -> Result<(), String> {
     let existing: Option<String> = conn
         .query_row(
             "SELECT value FROM ItemTable WHERE key = ?1",
@@ -442,6 +519,28 @@ fn upsert_windsurf_extension_state(conn: &Connection, api_server_url: &str) -> R
             "apiServerUrl".to_string(),
             Value::String(api_server_url.to_string()),
         );
+        // 官方扩展优先读取 pendingApiKeyMigration；这里写入可用 token，避免再次触发迁移链路。
+        if is_supported_windsurf_auth_token(access_token) {
+            obj.insert(
+                "windsurf.pendingApiKeyMigration".to_string(),
+                Value::String(access_token.to_string()),
+            );
+        } else {
+            obj.remove("windsurf.pendingApiKeyMigration");
+        }
+        // 关键: codeium.installationId 必须存在 — 缺这个字段 Windsurf 反作弊会把这次切号
+        // 当作"新机器登录"，触发额外验证 / Permission denied (error 12)。
+        // 优先保留原有值（同一机器多次切号要稳定），不存在才生成新的。
+        if !obj
+            .get("codeium.installationId")
+            .map(|v| v.is_string() && !v.as_str().unwrap_or("").trim().is_empty())
+            .unwrap_or(false)
+        {
+            obj.insert(
+                "codeium.installationId".to_string(),
+                Value::String(Uuid::new_v4().to_string()),
+            );
+        }
     }
 
     let serialized = serde_json::to_string(&state)
@@ -454,7 +553,7 @@ fn write_windsurf_auth_data(
     profile_dir: &Path,
     auth_status: &Value,
     account_label: &str,
-    api_key: &str,
+    access_token: &str,
     api_server_url: &str,
 ) -> Result<(), String> {
     let auth_status_content = serde_json::to_string(auth_status)
@@ -465,7 +564,7 @@ fn write_windsurf_auth_data(
         query_existing_secret_prefix(conn, WINDSURF_SESSIONS_SECRET_KEY)?;
     let sessions_payload = serde_json::json!([{
         "id": Uuid::new_v4().to_string(),
-        "accessToken": api_key,
+        "accessToken": access_token,
         "account": {
             "label": account_label,
             "id": account_label
@@ -491,16 +590,31 @@ fn write_windsurf_auth_data(
     upsert_item(conn, WINDSURF_API_SERVER_SECRET_KEY, &encrypted_api_server)?;
 
     upsert_item(conn, WINDSURF_SELECTED_AUTH_KEY, account_label)?;
-    upsert_windsurf_extension_state(conn, api_server_url)?;
+    upsert_windsurf_extension_state(conn, api_server_url, access_token)?;
+
+    // Onboarding 状态：标记新手向导已完成，避免 Windsurf 启动后弹引导浮窗
+    let onboarding = serde_json::json!({
+        "completed": true,
+        "version": 1,
+        "timestamp": Utc::now().timestamp_millis(),
+    });
+    upsert_item(
+        conn,
+        "windsurfOnboarding",
+        &serde_json::to_string(&onboarding)
+            .map_err(|e| format!("序列化 windsurfOnboarding 失败: {}", e))?,
+    )?;
 
     conn.execute("DELETE FROM ItemTable WHERE key LIKE 'windsurf_auth-%'", [])
         .map_err(|e| format!("清理旧 windsurf_auth-* 键失败: {}", e))?;
 
     let login_key = format!("windsurf_auth-{}", account_label);
     let usage_key = format!("windsurf_auth-{}-usages", account_label);
+    // 本地 Devin 3.x 写入的 extensionName 为 "Devin"；旧 Windsurf 为 "Windsurf"。
+    // 统一写 Devin 以匹配当前客户端字段，旧客户端忽略该展示字段。
     let usage_value = serde_json::json!([{
         "extensionId": "codeium.windsurf",
-        "extensionName": "Windsurf",
+        "extensionName": "Devin",
         "scopes": [],
         "lastUsed": Utc::now().timestamp_millis()
     }]);
@@ -564,28 +678,117 @@ pub fn update_default_settings(
     Ok(updated)
 }
 
-pub fn get_default_windsurf_user_data_dir() -> Result<PathBuf, String> {
+/// 返回 Devin/Windsurf 用户数据目录候选（新品牌优先）。
+pub fn windsurf_user_data_dir_candidates() -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
         let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join("Library/Application Support/Windsurf"));
+        let base = home.join("Library/Application Support");
+        return Ok(vec![base.join("Devin"), base.join("Windsurf")]);
     }
 
     #[cfg(target_os = "windows")]
     {
         let appdata =
             std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join("Windsurf"));
+        let base = PathBuf::from(appdata);
+        return Ok(vec![base.join("Devin"), base.join("Windsurf")]);
     }
 
     #[cfg(target_os = "linux")]
     {
         let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".config/Windsurf"));
+        let base = home.join(".config");
+        return Ok(vec![base.join("Devin"), base.join("Windsurf")]);
     }
 
     #[allow(unreachable_code)]
     Err("Windsurf 应用多开仅支持 macOS、Windows 和 Linux".to_string())
+}
+
+fn state_db_under_user_data_dir(user_data_dir: &Path) -> PathBuf {
+    user_data_dir
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb")
+}
+
+fn state_db_score(db_path: &Path) -> i32 {
+    if !db_path.is_file() {
+        return 0;
+    }
+    let Ok(conn) = Connection::open(db_path) else {
+        // 文件存在但无法打开时，仍高于“无文件”
+        return 10;
+    };
+    let mut score = 10;
+    if let Ok(Some(raw)) = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            [WINDSURF_EXTENSION_STATE_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        score += 20;
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            let has_installation_id = value
+                .get("codeium.installationId")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if has_installation_id {
+                score += 100;
+            }
+        }
+    }
+    if let Ok(Some(_)) = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            [WINDSURF_AUTH_STATUS_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        score += 30;
+    }
+    score
+}
+
+/// 在 Devin/Windsurf 候选目录中挑选最合适的默认用户数据目录。
+/// 优先级：含 installationId 的 state.vscdb > 含登录态的 state.vscdb > 任意 state.vscdb
+/// > 已存在目录 > 首个候选（Devin）。
+pub fn pick_preferred_windsurf_user_data_dir(candidates: &[PathBuf]) -> PathBuf {
+    if candidates.is_empty() {
+        return PathBuf::from("Devin");
+    }
+
+    let mut best_dir: Option<&PathBuf> = None;
+    let mut best_score = i32::MIN;
+    for dir in candidates {
+        let score = state_db_score(&state_db_under_user_data_dir(dir));
+        if score > best_score {
+            best_score = score;
+            best_dir = Some(dir);
+        }
+    }
+    if best_score > 0 {
+        if let Some(dir) = best_dir {
+            return dir.clone();
+        }
+    }
+
+    for dir in candidates {
+        if dir.is_dir() {
+            return dir.clone();
+        }
+    }
+    candidates[0].clone()
+}
+
+pub fn get_default_windsurf_user_data_dir() -> Result<PathBuf, String> {
+    let candidates = windsurf_user_data_dir_candidates()?;
+    Ok(pick_preferred_windsurf_user_data_dir(&candidates))
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
@@ -710,7 +913,9 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         } else {
             params.bind_account_id
         },
+        model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
+        app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
         last_launched_at: None,
         last_pid: None,
@@ -1163,6 +1368,20 @@ fn resolve_expected_windsurf_launch_path_for_match() -> Option<String> {
     Some(normalized)
 }
 
+fn normalize_windsurf_launch_identity(path: &str) -> Option<String> {
+    let normalized = normalize_path_for_compare(path);
+    if normalized.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(index) = normalized.find(".app") {
+            return Some(normalized[..index + 4].to_string());
+        }
+    }
+    Some(normalized)
+}
+
 fn filter_windsurf_entries_by_launch_path(
     entries: Vec<(u32, Option<String>)>,
     expected: Option<String>,
@@ -1171,16 +1390,26 @@ fn filter_windsurf_entries_by_launch_path(
         return entries;
     }
     let Some(expected) = expected else {
-        return Vec::new();
+        return entries;
+    };
+    let expected_identity = normalize_windsurf_launch_identity(&expected);
+    let Some(expected_identity) = expected_identity else {
+        return entries;
     };
     let exe_by_pid = collect_running_process_exe_by_pid();
     let mut result = Vec::new();
     let mut missing_exe = 0usize;
     let mut path_mismatch = 0usize;
-    for (pid, dir) in entries {
-        match exe_by_pid.get(&pid) {
-            Some(actual) if actual == &expected => result.push((pid, dir)),
-            Some(_) => path_mismatch += 1,
+    for (pid, dir) in &entries {
+        match exe_by_pid.get(pid) {
+            Some(actual) => {
+                let actual_identity = normalize_windsurf_launch_identity(actual);
+                if actual_identity.as_deref() == Some(expected_identity.as_str()) {
+                    result.push((*pid, dir.clone()));
+                } else {
+                    path_mismatch += 1;
+                }
+            }
             None => missing_exe += 1,
         }
     }
@@ -1189,15 +1418,13 @@ fn filter_windsurf_entries_by_launch_path(
             "[Windsurf Resolve] 启动路径硬匹配未命中：expected={}, path_mismatch={}, missing_exe={}",
             expected, path_mismatch, missing_exe
         ));
+        return entries;
     }
     result
 }
 
 pub fn collect_windsurf_process_entries() -> Vec<(u32, Option<String>)> {
     let expected_launch = resolve_expected_windsurf_launch_path_for_match();
-    if expected_launch.is_none() {
-        return Vec::new();
-    }
 
     let mut entries: HashMap<u32, Option<String>> = HashMap::new();
 
@@ -1235,10 +1462,16 @@ pub fn collect_windsurf_process_entries() -> Vec<(u32, Option<String>)> {
 
             #[cfg(target_os = "windows")]
             let is_windsurf = name == "windsurf.exe"
+                || name == "devin.exe"
                 || exe_path.ends_with("\\windsurf.exe")
-                || (name == "electron.exe" && exe_path.contains("\\windsurf\\"));
+                || exe_path.ends_with("\\devin.exe")
+                || (name == "electron.exe"
+                    && (exe_path.contains("\\windsurf\\") || exe_path.contains("\\devin\\")));
             #[cfg(target_os = "linux")]
-            let is_windsurf = name.contains("windsurf") || exe_path.contains("/windsurf");
+            let is_windsurf = name.contains("windsurf")
+                || name.contains("devin")
+                || exe_path.contains("/windsurf")
+                || exe_path.contains("/devin");
 
             if !is_windsurf || is_helper_process(&name, &args_line) {
                 continue;
@@ -1273,7 +1506,10 @@ pub fn collect_windsurf_process_entries() -> Vec<(u32, Option<String>)> {
                     Err(_) => continue,
                 };
                 let lower = cmdline.to_lowercase();
-                if !lower.contains("windsurf.app/contents/") || lower.contains("--type=") {
+                // Devin.app 为官网新包；Windsurf.app 兼容旧安装。
+                let is_devin_or_windsurf = lower.contains("devin.app/contents/")
+                    || lower.contains("windsurf.app/contents/");
+                if !is_devin_or_windsurf || lower.contains("--type=") {
                     continue;
                 }
                 let dir = extract_user_data_dir_from_command_line(cmdline).and_then(|value| {
@@ -1376,6 +1612,8 @@ fn focus_window_by_pid(pid: u32) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn focus_window_by_pid(pid: u32) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    let _spawn_guard = crate::modules::app_lifecycle::acquire_process_spawn_guard("PowerShell")
+        .map_err(|error| error.to_string())?;
     let command = format!(
         r#"$targetPid={pid};$h=[IntPtr]::Zero;for($i=0;$i -lt 20;$i++){{$p=Get-Process -Id $targetPid -ErrorAction Stop;$h=$p.MainWindowHandle;if ($h -ne 0) {{ break }};Start-Sleep -Milliseconds 150}};if ($h -eq 0) {{ throw 'MAIN_WINDOW_HANDLE_EMPTY' }};Add-Type @'
 using System;
@@ -1424,11 +1662,11 @@ pub fn focus_windsurf_instance(
 }
 
 fn normalize_custom_path(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    let normalized = modules::process::normalize_windows_user_facing_path(value);
+    if normalized.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(normalized)
     }
 }
 
@@ -1442,15 +1680,42 @@ fn normalize_macos_app_root(path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn read_macos_bundle_string(app_root: &Path, key: &str) -> Option<String> {
+    let plist = app_root.join("Contents").join("Info.plist");
+    let plist_str = plist.to_str()?;
+    let output = Command::new("plutil")
+        .args(["-extract", key, "raw", "-o", "-", plist_str])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn resolve_macos_exec_path(path_str: &str) -> Option<PathBuf> {
     let path = PathBuf::from(path_str);
     if let Some(app_root) = normalize_macos_app_root(&path) {
-        let exec_path = PathBuf::from(app_root)
-            .join("Contents")
-            .join("MacOS")
-            .join("Electron");
-        if exec_path.exists() {
-            return Some(exec_path);
+        let app_root_path = PathBuf::from(&app_root);
+        let macos_dir = app_root_path.join("Contents").join("MacOS");
+        // Devin 的 CFBundleExecutable 为 "Devin"；旧 Windsurf 多为 "Electron"。
+        if let Some(exec_name) = read_macos_bundle_string(&app_root_path, "CFBundleExecutable") {
+            let exec_path = macos_dir.join(exec_name);
+            if exec_path.exists() {
+                return Some(exec_path);
+            }
+        }
+        for name in ["Devin", "Electron", "Windsurf"] {
+            let exec_path = macos_dir.join(name);
+            if exec_path.exists() {
+                return Some(exec_path);
+            }
         }
     }
     if path.exists() {
@@ -1473,9 +1738,15 @@ fn detect_windsurf_exec_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         // On macOS, check well-known path first to avoid sysinfo TCC dialogs
-        let path = PathBuf::from("/Applications/Windsurf.app/Contents/MacOS/Electron");
-        if path.exists() {
-            return Some(path);
+        let candidates = [
+            "/Applications/Devin.app/Contents/MacOS/Devin",
+            "/Applications/Windsurf.app/Contents/MacOS/Electron",
+        ];
+        for candidate in candidates {
+            let path = PathBuf::from(candidate);
+            if path.exists() {
+                return Some(path);
+            }
         }
         // Fallback: try to find from running processes via ps
         for (pid, _) in collect_windsurf_process_entries() {
@@ -1515,18 +1786,12 @@ fn detect_windsurf_exec_path() -> Option<PathBuf> {
         {
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-                candidates.push(
-                    Path::new(&local_appdata)
-                        .join("Programs")
-                        .join("Windsurf")
-                        .join("Windsurf.exe"),
-                );
-                candidates.push(
-                    Path::new(&local_appdata)
-                        .join("Programs")
-                        .join("Windsurf")
-                        .join("Electron.exe"),
-                );
+                let programs = Path::new(&local_appdata).join("Programs");
+                for folder in ["Devin", "Windsurf"] {
+                    for exe in ["Devin.exe", "Windsurf.exe", "Electron.exe"] {
+                        candidates.push(programs.join(folder).join(exe));
+                    }
+                }
             }
             for candidate in candidates {
                 if candidate.exists() {
@@ -1535,10 +1800,10 @@ fn detect_windsurf_exec_path() -> Option<PathBuf> {
             }
             if let Some(path) = modules::process::detect_windows_exec_path_by_signatures(
                 "windsurf",
-                &["Windsurf.exe", "Electron.exe"],
-                &["windsurf"],
-                &["windsurf", "codeium"],
-                &["windsurf", "codeium"],
+                &["Devin.exe", "Windsurf.exe", "Electron.exe"],
+                &["devin", "windsurf"],
+                &["devin", "windsurf", "codeium", "exafunction"],
+                &["devin", "windsurf", "codeium", "exafunction"],
             ) {
                 return Some(path);
             }
@@ -1546,7 +1811,12 @@ fn detect_windsurf_exec_path() -> Option<PathBuf> {
 
         #[cfg(target_os = "linux")]
         {
-            let candidates = ["/usr/bin/windsurf", "/opt/windsurf/windsurf"];
+            let candidates = [
+                "/usr/bin/devin",
+                "/opt/devin/devin",
+                "/usr/bin/windsurf",
+                "/opt/windsurf/windsurf",
+            ];
             for candidate in candidates {
                 let path = PathBuf::from(candidate);
                 if path.exists() {
@@ -1561,34 +1831,37 @@ fn detect_windsurf_exec_path() -> Option<PathBuf> {
 
 fn path_looks_like_windsurf(path: &Path) -> bool {
     let text = path.to_string_lossy().to_lowercase();
-    text.contains("windsurf")
+    text.contains("devin") || text.contains("windsurf")
 }
 
 fn normalize_windsurf_path_for_config(path: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
-        return normalize_macos_app_root(path)
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        return normalize_macos_app_root(path).unwrap_or_else(|| {
+            modules::process::normalize_windows_user_facing_path(&path.to_string_lossy())
+        });
     }
     #[cfg(not(target_os = "macos"))]
     {
-        path.to_string_lossy().to_string()
+        modules::process::normalize_windows_user_facing_path(&path.to_string_lossy())
     }
 }
 
 pub fn detect_and_save_windsurf_launch_path(force: bool) -> Option<String> {
     let current = modules::config::get_user_config();
-    if !force && normalize_custom_path(&current.windsurf_app_path).is_some() {
-        return Some(current.windsurf_app_path);
+    if !force {
+        if let Some(configured) = normalize_custom_path(&current.windsurf_app_path) {
+            return Some(configured);
+        }
     }
 
     let detected = detect_windsurf_exec_path()?;
     let normalized = normalize_windsurf_path_for_config(&detected);
     if current.windsurf_app_path != normalized {
-        let path_to_save = normalized.clone();
+        let path = normalized.clone();
         if let Err(err) = modules::config::patch_user_config(move |config| {
             if force || normalize_custom_path(&config.windsurf_app_path).is_none() {
-                config.windsurf_app_path = path_to_save;
+                config.windsurf_app_path = path;
             }
             Ok(())
         }) {
@@ -1674,7 +1947,10 @@ fn spawn_windsurf_macos_open(
     let mut cmd = Command::new("open");
     sanitize_macos_gui_launch_env(&mut cmd);
     crate::modules::process::append_managed_proxy_env_to_open_args(&mut cmd);
-    cmd.arg("-n").arg("-a").arg(&app_root);
+    if use_new_window {
+        cmd.arg("-n");
+    }
+    cmd.arg("-a").arg(&app_root);
     cmd.arg("--args");
     cmd.arg("--user-data-dir").arg(target);
     if use_new_window {
@@ -1690,7 +1966,11 @@ fn spawn_windsurf_macos_open(
 
     let child =
         spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Windsurf 失败: {}", e))?;
-    modules::logger::log_info("Windsurf 启动命令已发送（open -n -a）");
+    modules::logger::log_info(if use_new_window {
+        "Windsurf 启动命令已发送（open -n -a）"
+    } else {
+        "Windsurf 启动命令已发送（open -a，复用窗口）"
+    });
     let probe_started = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(6);
     while probe_started.elapsed() < timeout {
@@ -1776,55 +2056,247 @@ pub fn start_windsurf_default_with_args_with_new_window(
     )
 }
 
+fn resolve_windsurf_entry_user_data_dir_for_matching(
+    dir: Option<&String>,
+    default_dir: Option<&str>,
+) -> Option<String> {
+    dir.and_then(|value| normalize_non_empty_path(Some(value.as_str())))
+        .or_else(|| default_dir.and_then(|value| normalize_non_empty_path(Some(value))))
+}
+
+fn windsurf_entry_matches_target_dirs(
+    dir: Option<&String>,
+    target_dirs: &HashSet<String>,
+    default_dir: Option<&str>,
+) -> bool {
+    resolve_windsurf_entry_user_data_dir_for_matching(dir, default_dir)
+        .map(|value| target_dirs.contains(&value))
+        .unwrap_or(false)
+}
+
+fn select_windsurf_main_pids_by_target_dirs(
+    entries: &[(u32, Option<String>)],
+    target_dirs: &HashSet<String>,
+    default_dir: Option<&str>,
+) -> Vec<u32> {
+    entries
+        .iter()
+        .filter_map(|(pid, dir)| {
+            windsurf_entry_matches_target_dirs(dir.as_ref(), target_dirs, default_dir)
+                .then_some(*pid)
+        })
+        .collect()
+}
+
+fn filter_windsurf_entries_by_target_dirs(
+    entries: Vec<(u32, Option<String>)>,
+    target_dirs: &HashSet<String>,
+    default_dir: Option<&str>,
+) -> Vec<(u32, Option<String>)> {
+    entries
+        .into_iter()
+        .filter(|(_, dir)| {
+            windsurf_entry_matches_target_dirs(dir.as_ref(), target_dirs, default_dir)
+        })
+        .collect()
+}
+
+fn collect_windsurf_remaining_pids(entries: &[(u32, Option<String>)]) -> Vec<u32> {
+    let mut pids: Vec<u32> = entries.iter().map(|(pid, _)| *pid).collect();
+    pids.sort();
+    pids.dedup();
+    pids
+}
+
+fn wait_windsurf_pids_exit(pids: &[u32], timeout_secs: u64) -> bool {
+    if pids.is_empty() {
+        return true;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        let any_alive = pids
+            .iter()
+            .any(|pid| *pid != 0 && modules::process::is_pid_running(*pid));
+        if !any_alive {
+            return true;
+        }
+        if start.elapsed() >= std::time::Duration::from_secs(timeout_secs) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+}
+
+fn request_windsurf_graceful_close(pid: u32) {
+    if pid == 0 || !modules::process::is_pid_running(pid) {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"System Events\" to set frontmost of (first process whose unix id is {}) to true\n\
+tell application \"System Events\" to keystroke \"q\" using command down",
+            pid
+        );
+        match Command::new("osascript").args(["-e", &script]).output() {
+            Ok(output) => {
+                if output.status.success() {
+                    modules::logger::log_info(&format!(
+                        "[Windsurf Close] 已发送优雅退出请求 pid={}",
+                        pid
+                    ));
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    modules::logger::log_warn(&format!(
+                        "[Windsurf Close] 优雅退出失败 pid={} err={}",
+                        pid,
+                        stderr.trim()
+                    ));
+                }
+            }
+            Err(err) => {
+                modules::logger::log_warn(&format!(
+                    "[Windsurf Close] 调用 osascript 失败 pid={} err={}",
+                    pid, err
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        modules::logger::log_info(&format!(
+            "[Windsurf Close] graceful taskkill start pid={}",
+            pid
+        ));
+        let output = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(value) => {
+                if value.status.success() {
+                    modules::logger::log_info(&format!(
+                        "[Windsurf Close] graceful taskkill success pid={} status={}",
+                        pid, value.status
+                    ));
+                } else {
+                    modules::logger::log_warn(&format!(
+                        "[Windsurf Close] graceful taskkill failed pid={} status={}",
+                        pid, value.status
+                    ));
+                }
+            }
+            Err(err) => {
+                modules::logger::log_warn(&format!(
+                    "[Windsurf Close] graceful taskkill error pid={} err={}",
+                    pid, err
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("kill")
+            .args(["-15", &pid.to_string()])
+            .output();
+    }
+}
+
 pub fn close_windsurf(user_data_dirs: &[String], timeout_secs: u64) -> Result<(), String> {
+    modules::logger::log_info("正在关闭受管 Windsurf 实例...");
     let target_dirs: HashSet<String> = user_data_dirs
         .iter()
         .map(|value| normalize_path_for_compare(value))
         .filter(|value| !value.is_empty())
         .collect();
     if target_dirs.is_empty() {
+        modules::logger::log_info("未提供可关闭的 Windsurf 实例目录");
         return Ok(());
     }
     let default_dir = get_default_windsurf_user_data_dir()
         .ok()
         .map(|value| normalize_path_for_compare(&value.to_string_lossy()))
         .filter(|value| !value.is_empty());
-    let allow_none_for_default = default_dir
-        .as_ref()
-        .map(|value| target_dirs.contains(value))
-        .unwrap_or(false);
-
+    modules::logger::log_info(&format!(
+        "[Windsurf Close] default_dir={}",
+        default_dir
+            .as_deref()
+            .map(|value| modules::process::summarize_text_for_process_log(value, 96))
+            .unwrap_or_else(|| "-".to_string())
+    ));
     let entries = collect_windsurf_process_entries();
-    let mut pids = Vec::new();
-    for (pid, dir) in entries {
-        match dir.as_ref() {
-            Some(value) => {
-                if target_dirs.contains(value) {
-                    pids.push(pid);
-                }
-            }
-            None if allow_none_for_default => pids.push(pid),
-            _ => {}
-        }
-    }
+    let mut pids =
+        select_windsurf_main_pids_by_target_dirs(&entries, &target_dirs, default_dir.as_deref());
     pids.sort();
     pids.dedup();
     if pids.is_empty() {
+        modules::logger::log_info("受管 Windsurf 实例未在运行，无需关闭");
+        return Ok(());
+    }
+    modules::logger::log_info(&format!(
+        "[Windsurf Close] matched_main_pids={}",
+        modules::process::summarize_pid_list_for_log(&pids)
+    ));
+
+    for pid in &pids {
+        request_windsurf_graceful_close(*pid);
+    }
+    if wait_windsurf_pids_exit(&pids, 2) {
+        modules::logger::log_info(&format!(
+            "[Windsurf Close] graceful close finished, targets={}",
+            modules::process::summarize_pid_list_for_log(&pids)
+        ));
         return Ok(());
     }
 
     for pid in &pids {
-        let _ = modules::process::close_pid(*pid, timeout_secs);
+        if let Err(err) = modules::process::close_pid(*pid, timeout_secs) {
+            modules::logger::log_warn(&format!(
+                "[Windsurf Close] close_pid returned error pid={} err={}",
+                pid, err
+            ));
+        }
     }
 
-    let still_running: Vec<u32> = pids
-        .into_iter()
-        .filter(|pid| modules::process::is_pid_running(*pid))
-        .collect();
-    if !still_running.is_empty() {
+    let mut remaining_entries = filter_windsurf_entries_by_target_dirs(
+        collect_windsurf_process_entries(),
+        &target_dirs,
+        default_dir.as_deref(),
+    );
+    if !remaining_entries.is_empty() {
+        let remaining_pids = collect_windsurf_remaining_pids(&remaining_entries);
+        modules::logger::log_warn(&format!(
+            "[Windsurf Close] first remaining pids after close={}",
+            modules::process::summarize_pid_list_for_log(&remaining_pids)
+        ));
+        for pid in &remaining_pids {
+            if let Err(err) = modules::process::close_pid(*pid, 6) {
+                modules::logger::log_warn(&format!(
+                    "[Windsurf Close] retry close_pid returned error pid={} err={}",
+                    pid, err
+                ));
+            }
+        }
+        remaining_entries = filter_windsurf_entries_by_target_dirs(
+            collect_windsurf_process_entries(),
+            &target_dirs,
+            default_dir.as_deref(),
+        );
+    }
+
+    if !remaining_entries.is_empty() {
+        let remaining_pids = collect_windsurf_remaining_pids(&remaining_entries);
         return Err(format!(
-            "无法关闭 Windsurf 实例进程，请手动关闭后重试: {}",
-            modules::process::summarize_pid_list_for_log(&still_running)
+            "无法关闭受管 Windsurf 实例进程，请手动关闭后重试: {}",
+            modules::process::summarize_pid_list_for_log(&remaining_pids)
         ));
     }
 
@@ -1849,21 +2321,22 @@ fn ensure_state_db_for_injection(profile_dir: &Path) -> Result<PathBuf, String> 
         return Ok(db_path);
     }
 
-    let default_dir = get_default_windsurf_user_data_dir()?;
-    let default_db = default_dir
-        .join("User")
-        .join("globalStorage")
-        .join("state.vscdb");
-    if default_db.exists() {
+    // 遍历 Devin/Windsurf 候选目录，按 installationId/登录态评分挑选复制源，
+    // 避免只读旧 Windsurf 路径，或误复制空的新 Devin DB。
+    let candidates = windsurf_user_data_dir_candidates()?;
+    let source_dir = pick_preferred_windsurf_user_data_dir(&candidates);
+    let source_db = state_db_under_user_data_dir(&source_dir);
+
+    if source_db.is_file() {
         let _ = ensure_profile_global_storage(profile_dir)?;
-        fs::copy(&default_db, &db_path).map_err(|e| format!("复制 state.vscdb 失败: {}", e))?;
+        fs::copy(&source_db, &db_path).map_err(|e| format!("复制 state.vscdb 失败: {}", e))?;
     }
 
     if !db_path.exists() {
         return Err("未找到 state.vscdb，请先勾选复制当前登录状态或先启动实例一次".to_string());
     }
 
-    let default_storage = default_dir
+    let default_storage = source_dir
         .join("User")
         .join("globalStorage")
         .join("storage.json");
@@ -1892,25 +2365,92 @@ pub fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> Result
         auth_status = serde_json::json!({});
     }
 
-    let api_key = resolve_account_api_key(&account)
-        .ok_or_else(|| "账号缺少 Windsurf apiKey，无法注入本地配置".to_string())?;
+    let access_token = resolve_account_session_access_token(&account)
+        .ok_or_else(|| "账号缺少 Windsurf 可用 token，无法注入本地配置".to_string())?;
+    let is_auth1_token = access_token.starts_with("devin-session-token$");
+    let api_key = if is_auth1_token {
+        access_token.clone()
+    } else {
+        resolve_account_api_key(&account)
+            .ok_or_else(|| "账号缺少 Windsurf apiKey，无法注入本地配置".to_string())?
+    };
     let api_server_url = resolve_account_api_server_url(&account, &auth_status);
     let account_label = resolve_account_label(&account, &auth_status);
 
     if let Some(obj) = auth_status.as_object_mut() {
         obj.insert("apiKey".to_string(), Value::String(api_key.clone()));
-        if let Some(name) = normalize_non_empty_text(account.github_name.as_deref()) {
-            obj.insert("name".to_string(), Value::String(name));
-        } else {
-            obj.insert("name".to_string(), Value::String(account_label.clone()));
-        }
-        if let Some(email) = normalize_non_empty_text(account.github_email.as_deref()) {
+        let display_name = normalize_non_empty_text(account.github_name.as_deref())
+            .unwrap_or_else(|| account_label.clone());
+        let display_email = normalize_non_empty_text(account.github_email.as_deref());
+        obj.insert("name".to_string(), Value::String(display_name.clone()));
+        if let Some(email) = display_email.clone() {
             obj.insert("email".to_string(), Value::String(email));
         }
         obj.insert(
             "apiServerUrl".to_string(),
             Value::String(api_server_url.clone()),
         );
+        // 关键: IDE 通过 status="SignedIn" 判断已登录，缺这个字段会显示未登录
+        obj.insert("status".to_string(), Value::String("SignedIn".to_string()));
+        // 关键: IDE 头像旁边显示用户名/邮箱靠这个嵌套对象
+        let mut user_obj = serde_json::Map::new();
+        user_obj.insert("name".to_string(), Value::String(display_name));
+        user_obj.insert(
+            "email".to_string(),
+            display_email
+                .as_ref()
+                .map(|e| Value::String(e.clone()))
+                .unwrap_or(Value::Null),
+        );
+        obj.insert("user".to_string(), Value::Object(user_obj));
+        // 时间戳标记本次切号
+        obj.insert(
+            "timestamp".to_string(),
+            Value::Number(serde_json::Number::from(Utc::now().timestamp_millis())),
+        );
+        if is_auth1_token {
+            obj.insert(
+                "sessionToken".to_string(),
+                Value::String(access_token.clone()),
+            );
+            obj.insert("authMethod".to_string(), Value::String("auth1".to_string()));
+            // Devin 账号: 写入 UserStatus protobuf 让 IDE 启动时 UI 显示信息完整
+            // (账号名/邮箱/计划状态等都从这个 proto 解出来)
+            if let Some(proto_b64) = account
+                .devin_user_status_proto_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "userStatusProtoBinaryBase64".to_string(),
+                    Value::String(proto_b64.to_string()),
+                );
+            }
+            // 同时把 account_id / org_id 也塞进去，IDE 启动时可能会读
+            if let Some(account_id) = account
+                .devin_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "accountId".to_string(),
+                    Value::String(account_id.to_string()),
+                );
+            }
+            if let Some(org_id) = account
+                .devin_org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "primaryOrgId".to_string(),
+                    Value::String(org_id.to_string()),
+                );
+            }
+        }
     }
 
     write_windsurf_auth_data(
@@ -1918,9 +2458,75 @@ pub fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> Result
         profile_dir,
         &auth_status,
         &account_label,
-        &api_key,
+        &access_token,
         &api_server_url,
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_preferred_windsurf_user_data_dir, state_db_under_user_data_dir};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cockpit-windsurf-test-{}-{}", name, nanos));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pick_prefers_state_db_over_empty_devin_dir() {
+        let root = temp_dir("prefer-state");
+        let devin = root.join("Devin");
+        let windsurf = root.join("Windsurf");
+        fs::create_dir_all(&devin).unwrap();
+        fs::create_dir_all(state_db_under_user_data_dir(&windsurf).parent().unwrap()).unwrap();
+        // 写入最小可用 sqlite，state_db_score 至少 > 0
+        let db = state_db_under_user_data_dir(&windsurf);
+        {
+            use rusqlite::Connection;
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT, value BLOB);
+                 INSERT INTO ItemTable VALUES ('codeium.windsurf', '{\"codeium.installationId\":\"id-1\"}');",
+            )
+            .unwrap();
+        }
+
+        let picked = pick_preferred_windsurf_user_data_dir(&[devin.clone(), windsurf.clone()]);
+        assert_eq!(picked, windsurf);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pick_prefers_existing_devin_dir_when_no_state_db() {
+        let root = temp_dir("prefer-devin-dir");
+        let devin = root.join("Devin");
+        let windsurf = root.join("Windsurf");
+        fs::create_dir_all(&devin).unwrap();
+        // windsurf path does not exist
+
+        let picked = pick_preferred_windsurf_user_data_dir(&[devin.clone(), windsurf.clone()]);
+        assert_eq!(picked, devin);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pick_falls_back_to_first_candidate_when_none_exist() {
+        let root = temp_dir("fallback");
+        let devin = root.join("Devin");
+        let windsurf = root.join("Windsurf");
+        let picked = pick_preferred_windsurf_user_data_dir(&[devin.clone(), windsurf]);
+        assert_eq!(picked, devin);
+        let _ = fs::remove_dir_all(root);
+    }
 }

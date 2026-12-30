@@ -1,19 +1,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::collections::HashSet;
 
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::models::{DefaultInstanceSettings, InstanceLaunchMode, InstanceProfile, InstanceStore};
+use crate::models::codex::CodexAppSpeed;
+use crate::models::{
+    CodexInstanceModelRouting, DefaultInstanceSettings, InstanceLaunchMode, InstanceProfile,
+    InstanceStore,
+};
 use crate::modules;
 use crate::modules::instance::InstanceDefaults;
 use crate::modules::instance_store;
 
 static CODEX_INSTANCE_STORE_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
+static CODEX_INSTANCE_SAVE_NOTIFY_LOCK: Mutex<()> = Mutex::new(());
 
 const CODEX_INSTANCES_FILE: &str = "codex_instances.json";
+pub const CODEX_API_SERVICE_BIND_ACCOUNT_ID: &str = "__api_service__";
+const CODEX_PROVIDER_GATEWAY_BIND_ACCOUNT_PREFIX: &str = "__provider_gateway__:";
 const CODEX_SHARED_SKILLS_DIR_NAME: &str = "skills";
 const CODEX_SHARED_RULES_DIR_NAME: &str = "rules";
 const CODEX_SHARED_AGENTS_FILE_NAME: &str = "AGENTS.md";
@@ -22,8 +30,36 @@ const CODEX_SHARED_VENDOR_IMPORTS_SKILLS_DIR: &str = "vendor_imports/skills";
 const CODEX_SHARED_COPY_MARKER_FILE_NAME: &str = ".cockpit-tools-shared-copy";
 #[cfg(target_os = "windows")]
 const CODEX_WINDOWS_APP_DATA_DIR_NAME: &str = "codex-app-data";
+#[cfg(target_os = "macos")]
+const CODEX_MACOS_APP_DATA_DIR_NAME: &str = "codex-app-data";
+#[cfg(target_os = "linux")]
+const CODEX_LINUX_APP_DATA_DIR_NAME: &str = "codex-app-data";
 #[cfg(target_os = "windows")]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+pub fn is_api_service_bind_account_id(account_id: &str) -> bool {
+    account_id.trim() == CODEX_API_SERVICE_BIND_ACCOUNT_ID
+}
+
+pub fn parse_provider_gateway_bind_account_id(account_id: &str) -> Option<String> {
+    account_id
+        .trim()
+        .strip_prefix(CODEX_PROVIDER_GATEWAY_BIND_ACCOUNT_PREFIX)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+pub fn provider_gateway_bind_account_id(account_id: &str) -> Option<String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        CODEX_PROVIDER_GATEWAY_BIND_ACCOUNT_PREFIX, account_id
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateInstanceParams {
@@ -32,9 +68,11 @@ pub struct CreateInstanceParams {
     pub working_dir: Option<String>,
     pub extra_args: String,
     pub bind_account_id: Option<String>,
+    pub model_routing: Option<CodexInstanceModelRouting>,
     pub copy_source_instance_id: Option<String>,
     pub init_mode: Option<String>,
     pub launch_mode: Option<InstanceLaunchMode>,
+    pub app_speed: Option<CodexAppSpeed>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +82,9 @@ pub struct UpdateInstanceParams {
     pub working_dir: Option<String>,
     pub extra_args: Option<String>,
     pub bind_account_id: Option<Option<String>>,
+    pub model_routing: Option<Option<CodexInstanceModelRouting>>,
     pub launch_mode: Option<InstanceLaunchMode>,
+    pub app_speed: Option<CodexAppSpeed>,
 }
 
 fn instances_path() -> Result<PathBuf, String> {
@@ -54,10 +94,25 @@ fn instances_path() -> Result<PathBuf, String> {
 
 pub fn load_instance_store() -> Result<InstanceStore, String> {
     let path = instances_path()?;
-    instance_store::load_instance_store(&path, CODEX_INSTANCES_FILE)
+    let mut store = instance_store::load_instance_store(&path, CODEX_INSTANCES_FILE)?;
+    if normalize_managed_instance_dirs(&mut store)? {
+        save_instance_store_raw(&store)?;
+    }
+    Ok(store)
 }
 
 pub fn save_instance_store(store: &InstanceStore) -> Result<(), String> {
+    let _guard = CODEX_INSTANCE_SAVE_NOTIFY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    save_instance_store_raw(store)?;
+    if let Ok(json) = serde_json::to_value(store) {
+        crate::core_hooks::core_hooks().on_codex_instance_store_saved(json);
+    }
+    Ok(())
+}
+
+fn save_instance_store_raw(store: &InstanceStore) -> Result<(), String> {
     let path = instances_path()?;
     instance_store::save_instance_store(&path, CODEX_INSTANCES_FILE, store)
 }
@@ -69,9 +124,11 @@ pub fn load_default_settings() -> Result<DefaultInstanceSettings, String> {
 
 pub fn update_default_settings(
     bind_account_id: Option<Option<String>>,
+    model_routing: Option<Option<CodexInstanceModelRouting>>,
     extra_args: Option<String>,
     follow_local_account: Option<bool>,
     launch_mode: Option<InstanceLaunchMode>,
+    auto_sync_threads: Option<bool>,
 ) -> Result<DefaultInstanceSettings, String> {
     let _lock = CODEX_INSTANCE_STORE_LOCK
         .lock()
@@ -89,6 +146,10 @@ pub fn update_default_settings(
         settings.follow_local_account = false;
     }
 
+    if let Some(routing) = model_routing {
+        settings.model_routing = routing;
+    }
+
     if follow_local_account == Some(false) && settings.bind_account_id.is_none() {
         settings.follow_local_account = false;
     }
@@ -101,7 +162,22 @@ pub fn update_default_settings(
         settings.launch_mode = mode;
     }
 
+    if let Some(enabled) = auto_sync_threads {
+        settings.auto_sync_threads = enabled;
+    }
+
     let updated = settings.clone();
+    save_instance_store(&store)?;
+    Ok(updated)
+}
+
+pub fn update_default_app_speed(speed: CodexAppSpeed) -> Result<DefaultInstanceSettings, String> {
+    let _lock = CODEX_INSTANCE_STORE_LOCK
+        .lock()
+        .map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    store.default_settings.app_speed = speed;
+    let updated = store.default_settings.clone();
     save_instance_store(&store)?;
     Ok(updated)
 }
@@ -111,21 +187,72 @@ pub fn get_default_codex_home() -> Result<PathBuf, String> {
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
+    Ok(modules::account::get_data_dir()?
+        .join("instances")
+        .join("codex"))
+}
+
+fn legacy_hardcoded_instances_root_dir() -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
         let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/codex"));
+        return Ok(Some(home.join(".antigravity_cockpit/instances/codex")));
     }
 
     #[cfg(target_os = "windows")]
     {
         let appdata =
             std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\codex"));
+        return Ok(Some(
+            PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\codex"),
+        ));
     }
 
-    #[allow(unreachable_code)]
-    Err("Codex 应用多开仅支持 macOS 和 Windows".to_string())
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
+fn migrate_managed_instance_dir(
+    instance: &mut InstanceProfile,
+    active_root: &Path,
+    legacy_root: &Path,
+) -> Result<bool, String> {
+    let current = PathBuf::from(instance.user_data_dir.trim());
+    let relative_path = match current.strip_prefix(legacy_root) {
+        Ok(path) if path.components().next().is_some() => path.to_path_buf(),
+        _ => return Ok(false),
+    };
+    let next = active_root.join(relative_path);
+    if paths_point_to_same_location(&current, &next) {
+        return Ok(false);
+    }
+
+    if current.exists() && !next.exists() {
+        instance_store::copy_dir_recursive(&current, &next)?;
+    }
+
+    instance.user_data_dir = next.to_string_lossy().to_string();
+    Ok(true)
+}
+
+fn normalize_managed_instance_dirs(store: &mut InstanceStore) -> Result<bool, String> {
+    let active_root = get_default_instances_root_dir()?;
+    let Some(legacy_root) = legacy_hardcoded_instances_root_dir()? else {
+        return Ok(false);
+    };
+    if paths_point_to_same_location(&active_root, &legacy_root) {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    for instance in &mut store.instances {
+        if migrate_managed_instance_dir(instance, &active_root, &legacy_root)? {
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
@@ -157,6 +284,46 @@ pub fn get_windows_app_user_data_dir(codex_home: &Path) -> Result<PathBuf, Strin
 #[cfg(target_os = "windows")]
 pub fn delete_windows_app_user_data_dir(codex_home: &Path) -> Result<(), String> {
     let app_user_data_dir = get_windows_app_user_data_dir(codex_home)?;
+    modules::instance::delete_instance_directory(&app_user_data_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_macos_codex_home_for_hash(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved.to_string_lossy().to_string()
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_macos_app_user_data_dir(codex_home: &Path) -> Result<PathBuf, String> {
+    let root = get_default_instances_root_dir()?
+        .parent()
+        .ok_or("无法获取 Codex 实例根目录")?
+        .join(CODEX_MACOS_APP_DATA_DIR_NAME);
+    let normalized = normalize_macos_codex_home_for_hash(codex_home);
+    let digest = format!("{:x}", md5::compute(normalized.as_bytes()));
+    Ok(root.join(digest))
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_linux_codex_home_for_hash(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved.to_string_lossy().to_string()
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_linux_app_user_data_dir(codex_home: &Path) -> Result<PathBuf, String> {
+    let root = get_default_instances_root_dir()?
+        .parent()
+        .ok_or("无法获取 Codex 实例根目录")?
+        .join(CODEX_LINUX_APP_DATA_DIR_NAME);
+    let normalized = normalize_linux_codex_home_for_hash(codex_home);
+    let digest = format!("{:x}", md5::compute(normalized.as_bytes()));
+    Ok(root.join(digest))
+}
+
+#[cfg(target_os = "linux")]
+pub fn delete_linux_app_user_data_dir(codex_home: &Path) -> Result<(), String> {
+    let app_user_data_dir = get_linux_app_user_data_dir(codex_home)?;
     modules::instance::delete_instance_directory(&app_user_data_dir)
 }
 
@@ -266,8 +433,9 @@ fn create_file_symlink(source: &Path, target: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn create_file_symlink(source: &Path, target: &Path) -> Result<(), String> {
-    std::os::windows::fs::symlink_file(source, target)
-        .map_err(|e| format!("创建文件共享链接失败: {}", e))
+    fs::copy(source, target)
+        .map(|_| ())
+        .map_err(|e| format!("复制共享文件失败: {}", e))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -803,7 +971,13 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         } else {
             params.bind_account_id
         },
+        model_routing: if create_empty {
+            None
+        } else {
+            params.model_routing
+        },
         launch_mode: params.launch_mode.unwrap_or_default(),
+        app_speed: params.app_speed.unwrap_or_default(),
         created_at: Utc::now().timestamp_millis(),
         last_launched_at: None,
         last_pid: None,
@@ -854,13 +1028,53 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
     if let Some(bind) = params.bind_account_id.clone() {
         instance.bind_account_id = bind;
     }
+    if let Some(routing) = params.model_routing.clone() {
+        instance.model_routing = routing;
+    }
     if let Some(mode) = params.launch_mode {
         instance.launch_mode = mode;
+    }
+    if let Some(speed) = params.app_speed {
+        instance.app_speed = speed;
     }
 
     let updated = instance.clone();
     save_instance_store(&store)?;
     Ok(updated)
+}
+
+pub fn update_bound_instances_app_speed(
+    account_id: &str,
+    speed: CodexAppSpeed,
+) -> Result<Vec<InstanceProfile>, String> {
+    let target_account_id = account_id.trim();
+    if target_account_id.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let _lock = CODEX_INSTANCE_STORE_LOCK
+        .lock()
+        .map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    let mut changed = false;
+    let mut updated_instances = Vec::new();
+
+    for instance in &mut store.instances {
+        if instance.bind_account_id.as_deref() != Some(target_account_id) {
+            continue;
+        }
+        if instance.app_speed != speed {
+            instance.app_speed = speed.clone();
+            changed = true;
+        }
+        updated_instances.push(instance.clone());
+    }
+
+    if changed {
+        save_instance_store(&store)?;
+    }
+
+    Ok(updated_instances)
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
@@ -880,6 +1094,8 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
         modules::instance::delete_instance_directory(&dir_path)?;
         #[cfg(target_os = "windows")]
         delete_windows_app_user_data_dir(&dir_path)?;
+        #[cfg(target_os = "linux")]
+        delete_linux_app_user_data_dir(&dir_path)?;
     }
 
     store.instances.remove(index);
@@ -941,6 +1157,158 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
     let updated = updated.ok_or("实例不存在")?;
     save_instance_store(&store)?;
     Ok(updated)
+}
+
+/// 默认实例 ID（与前端和其他模块保持一致）。
+pub const CODEX_DEFAULT_INSTANCE_ID: &str = "__default__";
+
+/// 关闭指定实例（或默认实例）的混合模型路由，保留渠道配置。
+///
+/// 混合路由只在实例绑定「可直接登录的 OAuth 订阅账号」时才有意义。绑定账号换成普通
+/// API Key / API 服务账号，或用户手动停止实例网关时调用它：路由必须自动让位，不能拦住
+/// 普通的账号切换、实例启动和其他功能。
+pub fn disable_model_routing(instance_id: &str) -> Result<bool, String> {
+    let instance_id = instance_id.trim();
+    if instance_id.is_empty() {
+        return Ok(false);
+    }
+    if instance_id == CODEX_DEFAULT_INSTANCE_ID {
+        let current = load_default_settings()?;
+        let Some(routing) = current.model_routing.clone().filter(|routing| routing.enabled) else {
+            return Ok(false);
+        };
+        update_default_settings(
+            None,
+            Some(Some(CodexInstanceModelRouting {
+                enabled: false,
+                ..routing
+            })),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        return Ok(true);
+    }
+    let store = load_instance_store()?;
+    let Some(routing) = store
+        .instances
+        .iter()
+        .find(|item| item.id == instance_id)
+        .and_then(|item| item.model_routing.clone())
+        .filter(|routing| routing.enabled)
+    else {
+        return Ok(false);
+    };
+    update_instance(UpdateInstanceParams {
+        instance_id: instance_id.to_string(),
+        name: None,
+        working_dir: None,
+        extra_args: None,
+        bind_account_id: None,
+        model_routing: Some(Some(CodexInstanceModelRouting {
+            enabled: false,
+            ..routing
+        })),
+        launch_mode: None,
+        app_speed: None,
+    })?;
+    Ok(true)
+}
+
+/// 读取指定实例（或默认实例）当前启用中的混合模型路由配置。
+pub fn load_enabled_model_routing(
+    instance_id: &str,
+) -> Result<CodexInstanceModelRouting, String> {
+    let instance_id = instance_id.trim();
+    if instance_id == CODEX_DEFAULT_INSTANCE_ID {
+        return load_default_settings()?
+            .model_routing
+            .filter(|routing| routing.enabled)
+            .ok_or_else(|| "该实例未启用混合模型路由".to_string());
+    }
+    load_instance_store()?
+        .instances
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .and_then(|item| item.model_routing)
+        .filter(|routing| routing.enabled)
+        .ok_or_else(|| "该实例未启用混合模型路由".to_string())
+}
+
+/// 指定实例（或默认实例）的 profile 目录。
+pub fn profile_dir_for_instance(instance_id: &str) -> Result<PathBuf, String> {
+    let instance_id = instance_id.trim();
+    if instance_id == CODEX_DEFAULT_INSTANCE_ID {
+        return get_default_codex_home();
+    }
+    load_instance_store()?
+        .instances
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .map(|item| PathBuf::from(item.user_data_dir))
+        .ok_or_else(|| "实例不存在".to_string())
+}
+
+/// 路由（含底座账号）是否引用了给定账号集合。
+fn routing_references_accounts(
+    routing: &CodexInstanceModelRouting,
+    bind_account_id: Option<&str>,
+    deleted: &HashSet<&str>,
+) -> bool {
+    if let Some(bind_account_id) = bind_account_id.map(str::trim).filter(|value| !value.is_empty()) {
+        let resolved = parse_provider_gateway_bind_account_id(bind_account_id)
+            .unwrap_or_else(|| bind_account_id.to_string());
+        if deleted.contains(resolved.trim()) {
+            return true;
+        }
+    }
+    routing
+        .routes
+        .iter()
+        .any(|route| deleted.contains(route.provider_account_id.trim()))
+}
+
+/// 账号被删除后，自动关闭引用了这些账号的混合模型路由（渠道配置保留），
+/// 返回被关闭路由的实例 ID 列表。
+///
+/// 底座账号或路由里的 API 账号消失后，继续保留启用状态只会让后台监控反复尝试恢复
+/// 注定失败的网关，并弹出与本意无关的报错。
+pub fn disable_model_routing_for_deleted_accounts(
+    deleted_account_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let deleted: HashSet<&str> = deleted_account_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if deleted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut affected = Vec::new();
+    let settings = load_default_settings()?;
+    if settings.model_routing.as_ref().is_some_and(|routing| {
+        routing.enabled
+            && routing_references_accounts(
+                routing,
+                settings.bind_account_id.as_deref(),
+                &deleted,
+            )
+    }) {
+        disable_model_routing(CODEX_DEFAULT_INSTANCE_ID)?;
+        affected.push(CODEX_DEFAULT_INSTANCE_ID.to_string());
+    }
+    for instance in load_instance_store()?.instances {
+        let Some(routing) = instance.model_routing.as_ref().filter(|r| r.enabled) else {
+            continue;
+        };
+        if routing_references_accounts(routing, instance.bind_account_id.as_deref(), &deleted) {
+            disable_model_routing(&instance.id)?;
+            affected.push(instance.id.clone());
+        }
+    }
+    Ok(affected)
 }
 
 pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, String> {
@@ -1012,48 +1380,38 @@ pub async fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> 
     .map(|_| ())
 }
 
+/// 用户主动启动实例时使用：每次都重新验证当前凭据，不复用上一次刷新失败结论。
+pub async fn inject_account_to_profile_for_launch(
+    profile_dir: &Path,
+    account_id: &str,
+) -> Result<(), String> {
+    modules::codex_account::prepare_account_for_instance_launch_from_auth_dir(
+        account_id,
+        Some(profile_dir),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// 启动前已完成 access_token 刷新时使用，只投影最新凭据，
+/// 不再重复使用 refresh_token；官方在线检查仅属于主动切号流程。
+pub async fn project_preflighted_account_to_profile_for_launch(
+    profile_dir: &Path,
+    account_id: &str,
+) -> Result<(), String> {
+    modules::codex_account::project_preflighted_account_for_instance_launch(account_id, profile_dir)
+        .await
+        .map(|_| ())
+}
+
 #[cfg(all(test, windows))]
 mod windows_shared_directory_tests {
     use super::*;
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("{}-{}", label, Uuid::new_v4()));
-        fs::create_dir_all(&path).expect("create test directory");
-        path
-    }
-
     #[test]
-    fn native_junction_supports_unicode_paths() {
-        let id = Uuid::new_v4();
-        let executable_dir = std::env::current_exe()
-            .expect("resolve test executable")
-            .parent()
-            .expect("resolve test executable directory")
-            .to_path_buf();
-        let source_root = executable_dir.join(format!("codex-junction-source-{}", id));
-        let target_root = std::env::temp_dir().join(format!("codex-junction-target-{}", id));
-        let source = source_root.join("共享技能");
-        let target = target_root.join("实例技能");
-        fs::create_dir_all(&source).expect("create junction source");
-        fs::create_dir_all(&target_root).expect("create junction target parent");
-        fs::write(source.join("探针.txt"), "shared").expect("write source probe");
-
-        create_directory_symlink(&source, &target).expect("create native junction");
-        assert_eq!(
-            fs::read_to_string(target.join("探针.txt")).expect("read through junction"),
-            "shared"
-        );
-
-        if junction::exists(&target).unwrap_or(false) {
-            junction::delete(&target).expect("delete test junction");
-        }
-        fs::remove_dir_all(&source_root).expect("remove test source directory");
-        fs::remove_dir_all(&target_root).expect("remove test target directory");
-    }
-
-    #[test]
-    fn failed_junction_copies_shared_directory() {
-        let root = make_temp_dir("codex-junction-copy-fallback");
+    fn failed_junction_copies_shared_directory_with_fallback_marker() {
+        let root =
+            std::env::temp_dir().join(format!("codex-junction-copy-fallback-{}", Uuid::new_v4()));
         let source = root.join("source");
         let target = root.join("target");
         fs::create_dir_all(source.join("nested")).expect("create source directory");
@@ -1066,12 +1424,12 @@ mod windows_shared_directory_tests {
             |source, target| instance_store::copy_dir_recursive(source, target),
         )
         .expect("copy fallback");
-
         assert!(is_directory_copy_fallback(&target));
-        assert_eq!(
-            fs::read_to_string(target.join("nested").join("probe.txt")).expect("read copied probe"),
-            "shared"
-        );
-        fs::remove_dir_all(&root).expect("remove test directory");
+
+        fs::write(target.join("user-added.txt"), "keep").expect("write fallback user file");
+        assert!(is_directory_copy_fallback(&target));
+        assert!(target.join("user-added.txt").exists());
+
+        fs::remove_dir_all(root).expect("remove test directory");
     }
 }

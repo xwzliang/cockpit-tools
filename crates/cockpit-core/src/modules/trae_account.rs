@@ -1,12 +1,12 @@
-// cockpit-core Trae 账号模块统一入口。
-// 按平台存储、导入、产品路径、注入和刷新职责拆分，保持原模块作用域不变。
-include!("trae_account_core_platform_storage.rs");
-include!("trae_account_core_import.rs");
-include!("trae_account_core_product_paths.rs");
-include!("trae_account_core_injection.rs");
-include!("trae_account_core_refresh.rs");
+// Trae 账号模块统一入口。
+// 业务分片按平台存储、导入 payload、产品路径和 Token 注入组织，
+// 通过 include! 保持原模块作用域与调用路径不变。
+include!("trae_account_platform_storage.rs");
+include!("trae_account_import_payload.rs");
+include!("trae_account_product_paths.rs");
+include!("trae_account_token_injection.rs");
 
 #[cfg(test)]
 mod tests {
-    include!("trae_account_core_tests.rs");
+    include!("trae_account_tests.rs");
 }

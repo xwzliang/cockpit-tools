@@ -2068,7 +2068,7 @@ pub fn codex_oauth_open_incognito_window(
     app_handle: AppHandle,
     auth_url: String,
 ) -> Result<(), String> {
-    codex_oauth::open_incognito_oauth_window(&app_handle, &auth_url)
+    crate::oauth_windows::open_codex_incognito_oauth_window(&app_handle, &auth_url)
 }
 
 /// OAuth：浏览器授权完成后按 loginId 完成登录
@@ -2121,7 +2121,7 @@ pub fn codex_oauth_login_cancel(
         result.as_ref().map(|_| "ok").map_err(|e| e)
     ));
     result?;
-    codex_oauth::close_oauth_window(&app_handle)
+    crate::oauth_windows::close_codex_oauth_window(&app_handle)
 }
 
 /// OAuth：手动提交回调链接（用于本地端口不可达时）
@@ -2135,7 +2135,7 @@ pub fn codex_oauth_submit_callback_url(
     let payload = serde_json::json!({ "loginId": login_id });
     let _ = app_handle.emit("codex-oauth-login-completed", payload.clone());
     let _ = app_handle.emit("ghcp-oauth-login-completed", payload);
-    codex_oauth::close_oauth_window(&app_handle)?;
+    crate::oauth_windows::close_codex_oauth_window(&app_handle)?;
     Ok(())
 }
 

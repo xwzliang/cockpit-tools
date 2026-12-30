@@ -4,12 +4,12 @@
 //! (auth1_XXX / devin-session-token$XXX 格式)。新注册的账号都属于 Devin 体系，
 //! 而老的 Firebase 邮密登录端点对它们返回 EMAIL_NOT_FOUND。
 //!
-//! 本模块实现 Devin Auth 的协议级登录与刷新流程。
+//! 本模块实现 Devin Auth 的协议级登录与刷新流程（2026-05 实测验证）。
 //!
 //! # 流程
 //!
 //! ```text
-//! 邮箱+密码                               (LoginWithPassword)
+//! 邮箱+密码                               (login_with_password)
 //!   ↓
 //! POST /_devin-auth/password/login        → auth1_token (长期凭证)
 //!   ↓
@@ -22,10 +22,7 @@
 //! GetCurrentUser(session)                 → user_status_proto (UI 显示)
 //! ```
 //!
-//! # 切号场景
-//!
-//! 切号时只需要 `auth1_token`（长期凭证，与 refresh_token 等价），调一次
-//! `full_refresh_from_auth1` 就能拿到所有 IDE 注入需要的字段。
+//! 切号场景：只需要 `auth1_token`，调一次 `full_refresh_from_auth1` 拿全所需字段。
 
 use base64::Engine;
 use reqwest::Client;
@@ -34,6 +31,7 @@ use serde_json::json;
 use std::time::Duration;
 
 use crate::modules::logger;
+use crate::utils::protobuf::{encode_string_field, read_varint, skip_field};
 
 // ========== 端点 ==========
 
@@ -46,6 +44,9 @@ const REGISTER_USER_URL: &str =
     "https://register.windsurf.com/exa.seat_management_pb.SeatManagementService/RegisterUser";
 const GET_CURRENT_USER_URL: &str =
     "https://windsurf.com/_backend/exa.seat_management_pb.SeatManagementService/GetCurrentUser";
+/// GetUserStatus: Devin 号查配额/计划，必须用 self-serve 域 + Bearer ide_token
+pub const GET_USER_STATUS_URL: &str =
+    "https://server.self-serve.windsurf.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
@@ -53,7 +54,6 @@ const SEC_CH_UA: &str = r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromi
 
 // ========== 公共数据结构 ==========
 
-/// 邮密登录的产物
 #[derive(Debug, Clone)]
 pub struct DevinPasswordLoginResult {
     pub auth1_token: String,
@@ -61,7 +61,6 @@ pub struct DevinPasswordLoginResult {
     pub email: Option<String>,
 }
 
-/// `full_refresh_from_auth1` 的产物
 #[derive(Debug, Clone)]
 pub struct DevinFullRefreshResult {
     pub ide_token: String,
@@ -73,125 +72,35 @@ pub struct DevinFullRefreshResult {
     pub user_status_proto_b64: Option<String>,
 }
 
-// ========== protobuf 编解码（仅 varint + length-delimited，够用） ==========
+// ========== protobuf 辅助：解析所有 length-delimited string 字段 ==========
 
-fn encode_varint(mut n: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10);
-    while n > 0x7F {
-        out.push(((n & 0x7F) as u8) | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-    out
-}
-
-fn proto_string_field(field_num: u32, value: &str) -> Vec<u8> {
-    let tag = (field_num << 3) | 2;
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() + 10);
-    out.extend(encode_varint(tag as u64));
-    out.extend(encode_varint(bytes.len() as u64));
-    out.extend_from_slice(bytes);
-    out
-}
-
-/// 简单 protobuf 解析：返回 field_num → list of (string | varint).
-/// 仅支持 wire type 0 (varint) 和 2 (length-delimited string)，足够当前用途。
-#[derive(Debug, Clone)]
-pub enum ProtoValue {
-    Varint(u64),
-    Bytes(Vec<u8>),
-}
-
-impl ProtoValue {
-    pub fn as_string(&self) -> Option<String> {
-        match self {
-            ProtoValue::Bytes(b) => String::from_utf8(b.clone()).ok(),
-            _ => None,
-        }
-    }
-}
-
-fn proto_parse(raw: &[u8]) -> std::collections::HashMap<u32, Vec<ProtoValue>> {
-    let mut result: std::collections::HashMap<u32, Vec<ProtoValue>> =
-        std::collections::HashMap::new();
-    let mut pos = 0;
-    while pos < raw.len() {
-        // 先读 tag (varint)
-        let (tag, consumed) = match read_varint(&raw[pos..]) {
-            Some(v) => v,
-            None => break,
-        };
-        pos += consumed;
+/// 从 proto 字节流里取出指定 field_num 的第一个 string 值。
+/// 仅支持 wire type 0 (varint) 和 2 (length-delimited)，足够当前需求。
+fn proto_get_first_string(data: &[u8], target_field: u32) -> Option<String> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let (tag, new_offset) = read_varint(data, offset).ok()?;
+        let wire_type = (tag & 7) as u8;
         let field_num = (tag >> 3) as u32;
-        let wire_type = tag & 0x07;
-        match wire_type {
-            0 => {
-                // varint
-                let (val, consumed) = match read_varint(&raw[pos..]) {
-                    Some(v) => v,
-                    None => break,
-                };
-                pos += consumed;
-                result
-                    .entry(field_num)
-                    .or_default()
-                    .push(ProtoValue::Varint(val));
+        if wire_type == 2 {
+            let (length, content_offset) = read_varint(data, new_offset).ok()?;
+            let length = length as usize;
+            if content_offset + length > data.len() {
+                return None;
             }
-            2 => {
-                // length-delimited
-                let (length, consumed) = match read_varint(&raw[pos..]) {
-                    Some(v) => v,
-                    None => break,
-                };
-                pos += consumed;
-                let length = length as usize;
-                if pos + length > raw.len() {
-                    break;
-                }
-                let bytes = raw[pos..pos + length].to_vec();
-                pos += length;
-                result
-                    .entry(field_num)
-                    .or_default()
-                    .push(ProtoValue::Bytes(bytes));
+            if field_num == target_field {
+                return String::from_utf8(data[content_offset..content_offset + length].to_vec())
+                    .ok();
             }
-            _ => break, // 不支持的 wire type，提前结束（足以满足当前需求）
-        }
-    }
-    result
-}
-
-fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
-    let mut result: u64 = 0;
-    let mut shift = 0u32;
-    let mut consumed = 0usize;
-    for &b in buf {
-        consumed += 1;
-        result |= ((b & 0x7F) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some((result, consumed));
-        }
-        shift += 7;
-        if shift >= 64 {
-            return None;
+            offset = content_offset + length;
+        } else {
+            offset = skip_field(data, new_offset, wire_type).ok()?;
         }
     }
     None
 }
 
-fn proto_get_string(
-    fields: &std::collections::HashMap<u32, Vec<ProtoValue>>,
-    field_num: u32,
-) -> Option<String> {
-    fields
-        .get(&field_num)?
-        .first()?
-        .as_string()
-        .filter(|s| !s.is_empty())
-}
-
-// ========== HTTP client 构造 ==========
+// ========== HTTP client ==========
 
 fn build_client() -> Result<Client, String> {
     Client::builder()
@@ -210,9 +119,7 @@ struct PasswordLoginResponse {
     email: Option<String>,
 }
 
-/// 协议级邮密登录（无 OTP、无浏览器、无外部依赖）
-///
-/// 实测端点（2026-05）。返回 `auth1_token`（Devin 长期凭证）。
+/// 协议级邮密登录（无 OTP、无浏览器）。返回 auth1_token。
 pub async fn login_with_password(
     email: &str,
     password: &str,
@@ -257,11 +164,9 @@ pub async fn login_with_password(
         .unwrap_or_else(|_| "<no-body>".to_string());
 
     if !status.is_success() {
-        // 服务端常见错误码映射成友好提示
         let friendly = if status.as_u16() == 401 || status.as_u16() == 403 {
             "邮箱或密码错误".to_string()
         } else if status.as_u16() == 404 {
-            // 未注册账号 connections 接口会先告诉，登录直接 404
             "邮箱未注册".to_string()
         } else if status.as_u16() == 429 {
             "请求过于频繁，请稍后再试".to_string()
@@ -277,7 +182,7 @@ pub async fn login_with_password(
 
     let parsed: PasswordLoginResponse = serde_json::from_str(&text).map_err(|e| {
         format!(
-            "解析 Devin 登录响应失败: {} (原始 body: {})",
+            "解析 Devin 登录响应失败: {} (body: {})",
             e,
             truncate(&text, 200)
         )
@@ -301,14 +206,13 @@ async fn windsurf_post_auth(
     client: &Client,
     auth1_token: &str,
 ) -> Result<(String, String, String, String), String> {
-    let body = proto_string_field(1, auth1_token);
+    let body = encode_string_field(1, auth1_token);
 
     let mut last_err = String::new();
     for attempt in 1..=3u32 {
         logger::log_info(&format!(
-            "[Windsurf Devin] WindsurfPostAuth (attempt {}/3, auth1={}...)",
-            attempt,
-            &auth1_token[..auth1_token.len().min(20)]
+            "[Windsurf Devin] WindsurfPostAuth (attempt {}/3)",
+            attempt
         ));
         let resp = client
             .post(POST_AUTH_URL)
@@ -329,13 +233,13 @@ async fn windsurf_post_auth(
                     let body_text = r.text().await.unwrap_or_default();
                     last_err = format!("HTTP {}: {}", status.as_u16(), truncate(&body_text, 200));
                     if attempt < 3 {
-                        let wait = if status.as_u16() >= 400 && status.as_u16() < 500 {
-                            // 4xx 大概率 auth1 未就绪 (刚生成的 auth1 服务端可能要 1-2 秒索引)
-                            Duration::from_millis((3000 * attempt) as u64)
+                        // 4xx 大概率 auth1 未就绪 (服务端索引需要 1-2 秒)，等更久
+                        let wait_ms = if status.as_u16() >= 400 && status.as_u16() < 500 {
+                            (3000 * attempt) as u64
                         } else {
-                            Duration::from_millis((2000 * attempt) as u64)
+                            (2000 * attempt) as u64
                         };
-                        tokio::time::sleep(wait).await;
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
                     return Err(format!("WindsurfPostAuth 失败: {}", last_err));
@@ -344,20 +248,14 @@ async fn windsurf_post_auth(
                     .bytes()
                     .await
                     .map_err(|e| format!("读取响应失败: {}", e))?;
-                let parsed = proto_parse(&raw);
-                let session_token = proto_get_string(&parsed, 1)
+                let session_token = proto_get_first_string(&raw, 1)
                     .filter(|s| s.starts_with("devin-session-token$"))
-                    .ok_or_else(|| {
-                        format!(
-                            "WindsurfPostAuth 响应未含 session_token (proto fields: {:?})",
-                            parsed.keys().collect::<Vec<_>>()
-                        )
-                    })?;
+                    .ok_or_else(|| "WindsurfPostAuth 响应未含 session_token".to_string())?;
                 let auth1_back =
-                    proto_get_string(&parsed, 3).unwrap_or_else(|| auth1_token.to_string());
-                let account_id = proto_get_string(&parsed, 4)
+                    proto_get_first_string(&raw, 3).unwrap_or_else(|| auth1_token.to_string());
+                let account_id = proto_get_first_string(&raw, 4)
                     .ok_or_else(|| "WindsurfPostAuth 响应未含 account_id".to_string())?;
-                let org_id = proto_get_string(&parsed, 5)
+                let org_id = proto_get_first_string(&raw, 5)
                     .ok_or_else(|| "WindsurfPostAuth 响应未含 org_id".to_string())?;
                 return Ok((session_token, auth1_back, account_id, org_id));
             }
@@ -383,7 +281,7 @@ async fn get_one_time_auth_token(
     account_id: &str,
     org_id: &str,
 ) -> Result<String, String> {
-    let body = proto_string_field(1, session_token);
+    let body = encode_string_field(1, session_token);
 
     let mut last_err = String::new();
     for attempt in 1..=3u32 {
@@ -418,8 +316,7 @@ async fn get_one_time_auth_token(
                     .bytes()
                     .await
                     .map_err(|e| format!("读取响应失败: {}", e))?;
-                let parsed = proto_parse(&raw);
-                let ott = proto_get_string(&parsed, 1)
+                let ott = proto_get_first_string(&raw, 1)
                     .filter(|s| s.starts_with("ott$"))
                     .ok_or_else(|| "GetOTT 响应未含 ott".to_string())?;
                 return Ok(ott);
@@ -440,7 +337,7 @@ async fn get_one_time_auth_token(
 // ========== 4. RegisterUser: ott → ide_token ==========
 
 async fn register_user(client: &Client, ott: &str) -> Result<String, String> {
-    let body = proto_string_field(1, ott);
+    let body = encode_string_field(1, ott);
 
     let mut last_err = String::new();
     for attempt in 1..=3u32 {
@@ -448,8 +345,11 @@ async fn register_user(client: &Client, ott: &str) -> Result<String, String> {
             .post(REGISTER_USER_URL)
             .header("Content-Type", "application/proto")
             .header("connect-protocol-version", "1")
-            // register.windsurf.com 期望 connect-es 风格 UA，不要带 x-devin-* headers
-            .header("User-Agent", "connect-es/1.5.0")
+            // 关键：UA 必须用 IDE 真实使用的 Go connect 客户端版本。
+            // 服务端在 RegisterUser 时把 ide_token 与 UA 绑定，后续 IDE 发消息
+            // UA 不匹配会被服务端 deny (error 12 — 能登录但不能对话)。
+            // 不要带 x-devin-* headers，register.windsurf.com 不识别。
+            .header("User-Agent", "connect-go/1.18.1 (go1.26.1)")
             .body(body.clone())
             .send()
             .await;
@@ -469,7 +369,7 @@ async fn register_user(client: &Client, ott: &str) -> Result<String, String> {
                     .bytes()
                     .await
                     .map_err(|e| format!("读取响应失败: {}", e))?;
-                // 找第一个 "devin-session-token$" 开头的 ASCII 字符串就是 ide_token
+                // 找第一个 "devin-session-token$" 开头的 ASCII 字符串
                 let needle = b"devin-session-token$";
                 if let Some(idx) = find_subslice(&raw, needle) {
                     let mut end = idx;
@@ -510,7 +410,7 @@ async fn get_current_user_proto(
     org_id: &str,
 ) -> Result<Vec<u8>, String> {
     // body = proto field 1 (string session) + 0x10 0x01 0x20 0x01 (field 2/4 varint=1)
-    let mut body = proto_string_field(1, session_token);
+    let mut body = encode_string_field(1, session_token);
     body.extend_from_slice(&[0x10, 0x01, 0x20, 0x01]);
 
     let resp = client
@@ -550,7 +450,8 @@ async fn get_current_user_proto(
 
 /// 用 auth1_token 跑完整 4 步链路，拿到 IDE 切号注入需要的所有字段
 ///
-/// 任何一步失败都返回 Err，避免产出"能登录但不能对话"的脏号。
+/// 任何一步失败都返回 Err（GetCurrentUser 除外，它失败不致命），
+/// 避免产出"能登录但不能对话"的脏号。
 pub async fn full_refresh_from_auth1(auth1_token: &str) -> Result<DevinFullRefreshResult, String> {
     let auth1 = auth1_token.trim();
     if !auth1.starts_with("auth1_") {
@@ -570,7 +471,6 @@ pub async fn full_refresh_from_auth1(auth1_token: &str) -> Result<DevinFullRefre
         account_id, org_id
     ));
 
-    // 浏览器里 PostAuth → GetOTT 之间有自然 RTT
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Step 2: GetOneTimeAuthToken
@@ -585,22 +485,28 @@ pub async fn full_refresh_from_auth1(auth1_token: &str) -> Result<DevinFullRefre
         ide_token.len()
     ));
 
-    // Step 4: GetCurrentUser → UserStatusProto
+    // Step 4: GetCurrentUser → UserStatusProto（失败不致命）
+    // 注意：必须用 RegisterUser 产出的 ide_token（机器绑定）调用，
+    // 用 session_token 调可能会拿到旧/错的 UserStatus。
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let user_status_proto_b64 =
-        match get_current_user_proto(&client, &session_token, &auth1_back, &account_id, &org_id)
-            .await
-        {
-            Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-            Err(err) => {
-                // GetCurrentUser 失败不致命，UI 显示信息缺失但能正常发消息
-                logger::log_warn(&format!(
-                    "[Windsurf Devin] GetCurrentUser 失败（不致命，将继续）: {}",
-                    err
-                ));
-                None
-            }
-        };
+    let user_status_proto_b64 = match get_current_user_proto(
+        &client,
+        &ide_token,
+        &auth1_back,
+        &account_id,
+        &org_id,
+    )
+    .await
+    {
+        Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        Err(err) => {
+            logger::log_warn(&format!(
+                "[Windsurf Devin] GetCurrentUser 失败（不致命）: {}",
+                err
+            ));
+            None
+        }
+    };
 
     Ok(DevinFullRefreshResult {
         ide_token,
@@ -609,6 +515,76 @@ pub async fn full_refresh_from_auth1(auth1_token: &str) -> Result<DevinFullRefre
         account_id,
         org_id,
         user_status_proto_b64,
+    })
+}
+
+// ========== GetUserStatus: 查 Devin 账号的计划/配额 ==========
+
+/// 用 ide_token 查询当前账号的 plan + 配额
+///
+/// 端点是 server.self-serve.windsurf.com（Devin 号专用），鉴权用 `Authorization: Bearer <ide_token>`。
+/// 返回 raw JSON Value，调用方按需提取 userStatus / planStatus / planInfo 等字段。
+///
+/// # 关键响应字段（实测）
+///
+/// ```text
+/// userStatus.planStatus.availablePromptCredits  // 剩余 (× 100)
+/// userStatus.planStatus.availableFlowCredits    // flow 剩余 (× 100)
+/// userStatus.planStatus.usedPromptCredits       // 已用 (× 100)
+/// userStatus.planStatus.planEnd                 // 计划结束时间
+/// userStatus.planStatus.dailyRemainingPercent / dailyQuotaRemainingPercent
+/// userStatus.planStatus.weeklyRemainingPercent / weeklyQuotaRemainingPercent
+/// userStatus.planStatus.dailyResetAtUnix / dailyQuotaResetAtUnix
+/// userStatus.planStatus.weeklyResetAtUnix / weeklyQuotaResetAtUnix
+/// userStatus.userUsedPromptCredits              // 备用已用字段
+/// planInfo.planName                             // FREE | PRO | TEAM | ENTERPRISE
+/// planInfo.monthlyPromptCredits                 // 月度总额度
+/// planInfo.monthlyFlowCredits                   // 月度 flow 总额度
+/// ```
+pub async fn fetch_devin_user_status(ide_token: &str) -> Result<serde_json::Value, String> {
+    let token = ide_token.trim();
+    if token.is_empty() {
+        return Err("ide_token 不能为空".to_string());
+    }
+    let client = build_client()?;
+    let versions = tokio::task::spawn_blocking(|| {
+        crate::modules::client_version::detect_windsurf_version_metadata("Devin", None)
+    })
+    .await
+    .unwrap_or_default();
+    let body = json!({
+        "metadata": {
+            "ide_name": "WINDSURF",
+            "ide_version": versions.ide_version.as_deref().unwrap_or("1.0.0"),
+            "extension_version": versions.extension_version.as_deref().unwrap_or("1.0.0"),
+            "api_key": token,
+        }
+    });
+    let resp = client
+        .post(GET_USER_STATUS_URL)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("GetUserStatus 请求失败: {}", e))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "GetUserStatus HTTP {}: {}",
+            status.as_u16(),
+            truncate(&text, 200)
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "解析 GetUserStatus 响应失败: {} (body_len={})",
+            e,
+            text.len()
+        )
     })
 }
 
@@ -627,32 +603,4 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn varint_roundtrip() {
-        for &n in &[0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64] {
-            let bytes = encode_varint(n);
-            let (decoded, _) = read_varint(&bytes).unwrap();
-            assert_eq!(decoded, n, "varint roundtrip failed for {}", n);
-        }
-    }
-
-    #[test]
-    fn proto_string_field_format() {
-        // 字段 1 string "hi" → tag(0x0A) + len(0x02) + "hi"
-        let bytes = proto_string_field(1, "hi");
-        assert_eq!(bytes, vec![0x0A, 0x02, b'h', b'i']);
-    }
-
-    #[test]
-    fn proto_parse_basic() {
-        let bytes = proto_string_field(1, "hello");
-        let parsed = proto_parse(&bytes);
-        assert_eq!(proto_get_string(&parsed, 1).as_deref(), Some("hello"));
-    }
 }

@@ -13,7 +13,7 @@ const CACHE_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct QuotaApiCacheRecord {
+pub struct QuotaApiCacheRecord {
     version: u8,
     source: String,
     custom_source: Option<String>,
@@ -65,7 +65,7 @@ fn cache_path(source: &str, email: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{}.json", hash_email(email))))
 }
 
-pub(crate) fn read_quota_cache(source: &str, email: &str) -> Option<QuotaApiCacheRecord> {
+pub fn read_quota_cache(source: &str, email: &str) -> Option<QuotaApiCacheRecord> {
     let path = cache_path(source, email).ok()?;
     let content = fs::read_to_string(path).ok()?;
     let record = serde_json::from_str::<QuotaApiCacheRecord>(&content).ok()?;

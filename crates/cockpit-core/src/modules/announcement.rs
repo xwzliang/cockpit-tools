@@ -10,6 +10,8 @@ use super::logger;
 const ANNOUNCEMENT_URL: &str =
     "https://raw.githubusercontent.com/jlcodes99/cockpit-tools/main/announcements.json";
 const ANNOUNCEMENT_CACHE_FILE: &str = "announcement_cache.json";
+const ANNOUNCEMENT_FORCE_REFRESH_ATTEMPTS_FILE: &str =
+    "announcement_force_refresh_attempt_versions.json";
 const ANNOUNCEMENT_READ_IDS_FILE: &str = "announcement_read_ids.json";
 const ANNOUNCEMENT_LOCAL_OVERRIDE_FILE: &str = "announcements.local.json";
 const CACHE_TTL_MS: i64 = 3_600_000;
@@ -108,6 +110,10 @@ pub struct TopRightAdLocale {
 #[serde(rename_all = "camelCase")]
 pub struct TopRightAd {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub relay_related: bool,
     #[serde(default)]
     pub priority: i64,
     pub text: String,
@@ -141,15 +147,123 @@ pub struct TopRightAd {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SponsorLocale {
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorIntegration {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub integration_type: String,
+    #[serde(default)]
+    pub base_url: String,
+    /// 已废弃的历史线路；命中时自动改写为当前 `base_url`。
+    #[serde(default)]
+    pub base_url_aliases: Vec<String>,
+    #[serde(default)]
+    pub wire_api: Option<String>,
+    #[serde(default)]
+    pub quick_configure: bool,
+    #[serde(default)]
+    pub dashboard_card: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(default)]
+    pub api_key_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sponsor {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub logo_url: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub integration: Option<SponsorIntegration>,
+    #[serde(default = "default_target_versions")]
+    pub target_versions: String,
+    #[serde(default)]
+    pub target_languages: Option<Vec<String>>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub locales: Option<HashMap<String, SponsorLocale>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorModuleLocale {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorModule {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub entry_visible: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default = "default_target_versions")]
+    pub target_versions: String,
+    #[serde(default)]
+    pub target_languages: Option<Vec<String>>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub locales: Option<HashMap<String, SponsorModuleLocale>>,
+    #[serde(default)]
+    pub sponsors: Vec<Sponsor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AnnouncementResponse {
     #[serde(default)]
     pub version: String,
     #[serde(default)]
+    pub force_refresh_versions: Vec<String>,
+    #[serde(default)]
     pub announcements: Vec<Announcement>,
     #[serde(default)]
     pub top_right_ad: Option<TopRightAd>,
+    #[serde(default = "default_true")]
+    pub api_relay_enabled: bool,
+    #[serde(default = "default_true")]
+    pub top_right_ads_enabled: bool,
     #[serde(default)]
     pub top_right_ads: Vec<TopRightAd>,
+    #[serde(default)]
+    pub sponsor_module: Option<SponsorModule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,8 +295,18 @@ pub struct TopRightAdState {
     pub ads: Vec<TopRightAd>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorModuleState {
+    pub sponsor_module: Option<SponsorModule>,
+}
+
 fn default_target_versions() -> String {
     "*".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn get_shared_dir() -> Result<PathBuf, String> {
@@ -195,6 +319,10 @@ fn get_shared_dir() -> Result<PathBuf, String> {
 
 fn get_cache_path() -> Result<PathBuf, String> {
     Ok(get_shared_dir()?.join(ANNOUNCEMENT_CACHE_FILE))
+}
+
+fn get_force_refresh_attempts_path() -> Result<PathBuf, String> {
+    Ok(get_shared_dir()?.join(ANNOUNCEMENT_FORCE_REFRESH_ATTEMPTS_FILE))
 }
 
 fn get_read_ids_path() -> Result<PathBuf, String> {
@@ -211,7 +339,7 @@ fn get_workspace_announcement_path() -> Option<PathBuf> {
     }
     Some(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
+            .join("../..")
             .join("announcements.json"),
     )
 }
@@ -262,9 +390,13 @@ fn load_cache() -> Result<Option<AnnouncementCache>, String> {
             time: legacy.time,
             data: AnnouncementResponse {
                 version: String::new(),
+                force_refresh_versions: Vec::new(),
                 announcements: legacy.data,
                 top_right_ad: None,
+                api_relay_enabled: default_true(),
+                top_right_ads_enabled: default_true(),
                 top_right_ads: Vec::new(),
+                sponsor_module: None,
             },
         }));
     }
@@ -303,6 +435,76 @@ fn remove_cache() -> Result<(), String> {
     let path = get_cache_path()?;
     if path.exists() {
         fs::remove_file(path).map_err(|e| format!("删除公告缓存失败: {}", e))?;
+    }
+    Ok(())
+}
+
+fn load_force_refresh_attempt_versions() -> Result<Vec<String>, String> {
+    let path = get_force_refresh_attempts_path()?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content =
+        fs::read_to_string(&path).map_err(|e| format!("读取公告强刷版本状态失败: {}", e))?;
+    if content.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    match serde_json::from_str::<Vec<String>>(&content) {
+        Ok(versions) => Ok(versions),
+        Err(error) => {
+            match crate::modules::atomic_write::quarantine_file(&path, "invalid-json") {
+                Ok(Some(backup_path)) => logger::log_warn(&format!(
+                    "[Announcement] 公告强刷版本状态解析失败，已隔离并重建: path={}, backup={}, error={}",
+                    path.display(),
+                    backup_path.display(),
+                    error
+                )),
+                Ok(None) => logger::log_warn(&format!(
+                    "[Announcement] 公告强刷版本状态解析失败，文件已不存在，将重建: path={}, error={}",
+                    path.display(),
+                    error
+                )),
+                Err(backup_error) => logger::log_warn(&format!(
+                    "[Announcement] 公告强刷版本状态解析失败且隔离失败，将重建: path={}, parse_error={}, backup_error={}",
+                    path.display(),
+                    error,
+                    backup_error
+                )),
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn save_force_refresh_attempt_versions(versions: &[String]) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(versions)
+        .map_err(|e| format!("序列化公告强刷版本状态失败: {}", e))?;
+    crate::modules::atomic_write::write_string_atomic(&get_force_refresh_attempts_path()?, &content)
+        .map_err(|e| format!("写入公告强刷版本状态失败: {}", e))
+}
+
+fn has_attempted_force_refresh_for_version(current_version: &str) -> Result<bool, String> {
+    let current_version = current_version.trim();
+    if current_version.is_empty() {
+        return Ok(true);
+    }
+    Ok(load_force_refresh_attempt_versions()?
+        .iter()
+        .any(|version| version.trim() == current_version))
+}
+
+fn mark_force_refresh_attempted_for_version(current_version: &str) -> Result<(), String> {
+    let current_version = current_version.trim();
+    if current_version.is_empty() {
+        return Ok(());
+    }
+    let mut versions = load_force_refresh_attempt_versions()?;
+    if !versions
+        .iter()
+        .any(|version| version.trim() == current_version)
+    {
+        versions.push(current_version.to_string());
+        save_force_refresh_attempt_versions(&versions)?;
     }
     Ok(())
 }
@@ -555,13 +757,21 @@ fn filter_top_right_ad_item(
     mut item: TopRightAd,
     current_version: &str,
     locale: &str,
+    api_relay_enabled: bool,
 ) -> Option<TopRightAd> {
+    if !item.enabled {
+        return None;
+    }
     if item.id == "top-right-ad-2026-04-shop"
         || item.text.contains("GPT Plus 30天成品号")
         || item.cta_url.as_deref().unwrap_or("").contains("xiangzili.xyz")
     {
         return None;
     }
+    if item.relay_related && !api_relay_enabled {
+        return None;
+    }
+
     let target_versions = if item.target_versions.trim().is_empty() {
         "*"
     } else {
@@ -592,18 +802,22 @@ fn filter_top_right_ad(
     ad: Option<TopRightAd>,
     current_version: &str,
     locale: &str,
+    api_relay_enabled: bool,
 ) -> Option<TopRightAd> {
-    filter_top_right_ad_item(ad?, current_version, locale)
+    filter_top_right_ad_item(ad?, current_version, locale, api_relay_enabled)
 }
 
 fn filter_top_right_ads(
     ads: Vec<TopRightAd>,
     current_version: &str,
     locale: &str,
+    api_relay_enabled: bool,
 ) -> Vec<TopRightAd> {
     let mut filtered: Vec<TopRightAd> = ads
         .into_iter()
-        .filter_map(|item| filter_top_right_ad_item(item, current_version, locale))
+        .filter_map(|item| {
+            filter_top_right_ad_item(item, current_version, locale, api_relay_enabled)
+        })
         .collect();
 
     filtered.sort_by(|a, b| {
@@ -613,6 +827,130 @@ fn filter_top_right_ads(
     });
 
     filtered
+}
+
+fn apply_localized_sponsor_module(module: &SponsorModule, locale: &str) -> SponsorModule {
+    let mut localized = module.clone();
+    if let Some(locales) = &module.locales {
+        let lower_locale = locale.to_lowercase();
+        let matched_key = locales.keys().find(|key| {
+            let normalized_key = key.to_lowercase();
+            normalized_key == lower_locale || lower_locale.starts_with(&(normalized_key + "-"))
+        });
+
+        if let Some(key) = matched_key {
+            if let Some(localized_data) = locales.get(key) {
+                if let Some(title) = &localized_data.title {
+                    localized.title = title.clone();
+                }
+                if let Some(subtitle) = &localized_data.subtitle {
+                    localized.subtitle = subtitle.clone();
+                }
+            }
+        }
+    }
+
+    localized
+}
+
+fn apply_localized_sponsor(sponsor: &Sponsor, locale: &str) -> Sponsor {
+    let mut localized = sponsor.clone();
+    if let Some(locales) = &sponsor.locales {
+        let lower_locale = locale.to_lowercase();
+        let matched_key = locales.keys().find(|key| {
+            let normalized_key = key.to_lowercase();
+            normalized_key == lower_locale || lower_locale.starts_with(&(normalized_key + "-"))
+        });
+
+        if let Some(key) = matched_key {
+            if let Some(localized_data) = locales.get(key) {
+                if let Some(badge) = &localized_data.badge {
+                    localized.badge = Some(badge.clone());
+                }
+                if let Some(description) = &localized_data.description {
+                    localized.description = description.clone();
+                }
+            }
+        }
+    }
+
+    localized
+}
+
+fn is_visible_for_current_context(
+    target_versions: &str,
+    target_languages: &Option<Vec<String>>,
+    expires_at: &Option<String>,
+    current_version: &str,
+    locale: &str,
+) -> bool {
+    let target_versions = if target_versions.trim().is_empty() {
+        "*"
+    } else {
+        target_versions
+    };
+    if !match_version(current_version, target_versions) {
+        return false;
+    }
+    if let Some(languages) = target_languages {
+        if !is_language_match(locale, languages) {
+            return false;
+        }
+    }
+    if let Some(expires_at) = expires_at {
+        if let Some(expire_ms) = parse_datetime_millis(expires_at) {
+            if expire_ms < Utc::now().timestamp_millis() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn filter_sponsor_module(
+    module: Option<SponsorModule>,
+    current_version: &str,
+    locale: &str,
+) -> Option<SponsorModule> {
+    let mut module = module?;
+    if !module.enabled || !module.entry_visible {
+        return None;
+    }
+    if !is_visible_for_current_context(
+        &module.target_versions,
+        &module.target_languages,
+        &module.expires_at,
+        current_version,
+        locale,
+    ) {
+        return None;
+    }
+
+    module = apply_localized_sponsor_module(&module, locale);
+    module.sponsors = module
+        .sponsors
+        .into_iter()
+        .filter(|sponsor| {
+            !sponsor.id.trim().is_empty()
+                && !sponsor.name.trim().is_empty()
+                && is_visible_for_current_context(
+                    &sponsor.target_versions,
+                    &sponsor.target_languages,
+                    &sponsor.expires_at,
+                    current_version,
+                    locale,
+                )
+        })
+        .map(|sponsor| apply_localized_sponsor(&sponsor, locale))
+        .collect();
+
+    module.sponsors.sort_by(|a, b| {
+        let a_time = parse_datetime_millis(&a.created_at).unwrap_or(0);
+        let b_time = parse_datetime_millis(&b.created_at).unwrap_or(0);
+        b.priority.cmp(&a.priority).then(b_time.cmp(&a_time))
+    });
+
+    Some(module)
 }
 
 async fn fetch_remote_announcements() -> Result<AnnouncementResponse, String> {
@@ -644,14 +982,103 @@ async fn fetch_remote_announcements() -> Result<AnnouncementResponse, String> {
         .map_err(|e| format!("解析远端公告失败: {}", e))
 }
 
+fn should_force_refresh_for_version(payload: &AnnouncementResponse, current_version: &str) -> bool {
+    payload
+        .force_refresh_versions
+        .iter()
+        .map(|pattern| pattern.trim())
+        .filter(|pattern| !pattern.is_empty())
+        .any(|pattern| match_version(current_version, pattern))
+}
+
+async fn try_load_force_refreshed_announcements(
+    current_version: &str,
+    cache_is_fresh: bool,
+) -> Result<Option<AnnouncementResponse>, String> {
+    if has_attempted_force_refresh_for_version(current_version)? {
+        return Ok(None);
+    }
+
+    match fetch_remote_announcements().await {
+        Ok(payload) => {
+            if let Err(err) = mark_force_refresh_attempted_for_version(current_version) {
+                logger::log_warn(&format!(
+                    "[Announcement] 记录版本强刷检查状态失败: version={}, error={}",
+                    current_version, err
+                ));
+            }
+
+            if should_force_refresh_for_version(&payload, current_version) {
+                logger::log_info(&format!(
+                    "[Announcement] 当前版本命中强刷配置，已刷新远端公告缓存: version={}",
+                    current_version
+                ));
+                if let Err(err) = save_cache(&payload) {
+                    logger::log_warn(&format!("[Announcement] 保存公告缓存失败: {}", err));
+                }
+                return Ok(Some(payload));
+            }
+
+            logger::log_info(&format!(
+                "[Announcement] 当前版本未命中强刷配置: version={}",
+                current_version
+            ));
+            if !cache_is_fresh {
+                if let Err(err) = save_cache(&payload) {
+                    logger::log_warn(&format!("[Announcement] 保存公告缓存失败: {}", err));
+                }
+                return Ok(Some(payload));
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if let Err(mark_err) = mark_force_refresh_attempted_for_version(current_version) {
+                logger::log_warn(&format!(
+                    "[Announcement] 记录版本强刷失败状态失败: version={}, error={}",
+                    current_version, mark_err
+                ));
+            }
+            logger::log_warn(&format!(
+                "[Announcement] 版本强刷检查拉取远端失败，将继续使用缓存: version={}, error={}",
+                current_version, err
+            ));
+            Ok(None)
+        }
+    }
+}
+
 async fn load_announcements_raw() -> Result<AnnouncementResponse, String> {
     if let Some(local_data) = load_local_announcements()? {
         return Ok(local_data);
     }
 
-    if let Some(cache) = load_cache()? {
-        let age_ms = Utc::now().timestamp_millis() - cache.time;
-        if age_ms < CACHE_TTL_MS {
+    let current_version = env!("CARGO_PKG_VERSION");
+    let cached = load_cache()?;
+    let cache_is_fresh = cached
+        .as_ref()
+        .map(|cache| Utc::now().timestamp_millis() - cache.time < CACHE_TTL_MS)
+        .unwrap_or(false);
+
+    let external_network_enabled =
+        crate::modules::config::get_user_config().external_network_enabled;
+
+    // #1104: when external network is disabled, never hit remote announcement URLs.
+    if !external_network_enabled {
+        if let Some(cache) = cached {
+            logger::log_info("[Announcement] 外连已关闭，使用本地缓存公告");
+            return Ok(cache.data);
+        }
+        return Err("外连已关闭，无法拉取远端公告".to_string());
+    }
+
+    if let Some(payload) =
+        try_load_force_refreshed_announcements(current_version, cache_is_fresh).await?
+    {
+        return Ok(payload);
+    }
+
+    if let Some(cache) = cached {
+        if cache_is_fresh {
             logger::log_info("[Announcement] 使用本地缓存公告");
             return Ok(cache.data);
         }
@@ -706,9 +1133,67 @@ pub async fn get_top_right_ad_state() -> Result<TopRightAdState, String> {
     let current_version = env!("CARGO_PKG_VERSION");
     let locale = config::get_user_config().language.to_lowercase();
     let raw_payload = load_announcements_raw().await?;
-    let ad = filter_top_right_ad(raw_payload.top_right_ad, current_version, &locale);
-    let ads = filter_top_right_ads(raw_payload.top_right_ads, current_version, &locale);
+    if !raw_payload.top_right_ads_enabled {
+        return Ok(TopRightAdState {
+            ad: None,
+            ads: Vec::new(),
+        });
+    }
+
+    let ad = filter_top_right_ad(
+        raw_payload.top_right_ad,
+        current_version,
+        &locale,
+        raw_payload.api_relay_enabled,
+    );
+    let ads = filter_top_right_ads(
+        raw_payload.top_right_ads,
+        current_version,
+        &locale,
+        raw_payload.api_relay_enabled,
+    );
     Ok(TopRightAdState { ad, ads })
+}
+
+pub async fn get_sponsor_module_state() -> Result<SponsorModuleState, String> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    let locale = config::get_user_config().language.to_lowercase();
+    let raw_payload = load_announcements_raw().await?;
+    if !raw_payload.api_relay_enabled {
+        return Ok(SponsorModuleState {
+            sponsor_module: None,
+        });
+    }
+    let sponsor_module =
+        filter_sponsor_module(raw_payload.sponsor_module, current_version, &locale);
+    Ok(SponsorModuleState { sponsor_module })
+}
+
+pub async fn sync_sponsor_routes_from_announcements(
+) -> Result<crate::modules::sponsor_route_sync::SponsorRouteSyncSummary, String> {
+    let raw_payload = load_announcements_raw().await?;
+    if !raw_payload.api_relay_enabled {
+        return Ok(Default::default());
+    }
+    let Some(module) = raw_payload.sponsor_module else {
+        return Ok(Default::default());
+    };
+    let sponsors = module.sponsors;
+    crate::runtime::spawn_blocking(move || {
+        crate::modules::sponsor_route_sync::sync_sponsor_routes(&sponsors)
+    })
+    .await
+    .map_err(|error| format!("赞助商线路同步任务失败: {}", error))?
+}
+
+pub async fn force_refresh_sponsor_module() -> Result<SponsorModuleState, String> {
+    remove_cache()?;
+    get_sponsor_module_state().await
+}
+
+pub async fn force_refresh_top_right_ad() -> Result<TopRightAdState, String> {
+    remove_cache()?;
+    get_top_right_ad_state().await
 }
 
 pub async fn mark_announcement_as_read(id: &str) -> Result<(), String> {
@@ -727,11 +1212,6 @@ pub async fn mark_all_announcements_as_read() -> Result<(), String> {
     let announcements = filter_announcements(raw_payload.announcements, current_version, &locale);
     let ids: Vec<String> = announcements.iter().map(|item| item.id.clone()).collect();
     save_read_ids(&ids)
-}
-
-pub async fn force_refresh_top_right_ad() -> Result<TopRightAdState, String> {
-    remove_cache()?;
-    get_top_right_ad_state().await
 }
 
 pub async fn force_refresh_announcements() -> Result<AnnouncementState, String> {

@@ -5,111 +5,59 @@ edition = "2021"
 authors = ["jlcodes"]
 license = "CC-BY-NC-SA-4.0"
 
-[features]
-# Default is intentionally zero-Tauri so both `src-tauri` and headless CLI
-# builds share the decoupled core primitives cleanly.
-default = []
-
-# Transitional feature guarding the pre-existing drifted module fork until
-# Phase 0b finishes promoting the canonical `src-tauri/src/{models,modules,utils}`
-# modules into `cockpit-core`.
-legacy-fork = [
-    "dep:anyhow",
-    "dep:dirs",
-    "dep:reqwest",
-    "dep:tracing",
-    "dep:uuid",
-    "dep:url",
-    "dep:regex",
-    "dep:futures",
-    "dep:sysinfo",
-    "dep:log",
-    "dep:base64",
-    "dep:md5",
-    "dep:urlencoding",
-    "dep:lazy_static",
-    "dep:toml_edit",
-    "dep:rusqlite",
-    "dep:tracing-subscriber",
-    "dep:tracing-appender",
-    "dep:tracing-log",
-    "dep:trash",
-    "dep:tauri",
-    "dep:tauri-plugin-notification",
-    "dep:rand",
-    "dep:sha2",
-    "dep:ring",
-    "dep:tokio-tungstenite",
-    "dep:futures-util",
-    "dep:rustls",
-    "dep:rcgen",
-    "dep:tokio-rustls",
-    "dep:libc",
-    "dep:aes",
-    "dep:aes-gcm",
-    "dep:cbc",
-    "dep:pbkdf2",
-    "dep:sha1",
-    "dep:tiny_http",
-    "dep:rsa",
-    "dep:serde_urlencoded",
-    "dep:mac-notification-sys",
-    "dep:windows",
-    "dep:junction",
-]
-
 [dependencies]
-# Zero-Tauri core primitives
+# Zero-Tauri canonical core shared by `src-tauri` and `cockpit-cli`.
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+anyhow.workspace = true
 chrono.workspace = true
+dirs.workspace = true
+glob = "0.3"
+toml_edit = "0.20"
+uuid.workspace = true
+reqwest = { version = "0.12", features = ["json", "gzip", "brotli", "deflate", "zstd", "stream", "socks", "blocking"] }
+quick-xml = "0.40"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+tracing-log.workspace = true
+rusqlite.workspace = true
+base64 = "0.22"
+minisign-verify = "0.2"
 tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+ring = "0.17"
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "rand_core"] }
+crypto_box = { version = "0.9.1", features = ["seal", "std"] }
+rsa.workspace = true
+serde_urlencoded.workspace = true
+url.workspace = true
+regex.workspace = true
+rand.workspace = true
+futures.workspace = true
+sysinfo.workspace = true
+libc.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
+md5 = "0.7"
+tiny_http.workspace = true
+urlencoding = "2.1"
+lazy_static = "1.5"
+trash.workspace = true
+reqwest_dav = "0.3.3"
+zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
 
-# Transitional legacy-fork dependencies (removed once Phase 0b completes)
-anyhow = { workspace = true, optional = true }
-dirs = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
-uuid = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-regex = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
-sysinfo = { workspace = true, optional = true }
-log = { version = "0.4", optional = true }
-base64 = { version = "0.22", optional = true }
-md5 = { version = "0.7", optional = true }
-urlencoding = { version = "2.1", optional = true }
-lazy_static = { version = "1.5", optional = true }
-toml_edit = { version = "0.20", optional = true }
-rusqlite = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
-tracing-appender = { workspace = true, optional = true }
-tracing-log = { workspace = true, optional = true }
-trash = { workspace = true, optional = true }
-tauri = { workspace = true, optional = true }
-tauri-plugin-notification = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-ring = { version = "0.17", optional = true }
-tokio-tungstenite = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-rcgen = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
-aes = { workspace = true, optional = true }
-aes-gcm = { workspace = true, optional = true }
-cbc = { workspace = true, optional = true }
-pbkdf2 = { workspace = true, optional = true }
-sha1 = { workspace = true, optional = true }
-tiny_http = { workspace = true, optional = true }
-rsa = { workspace = true, optional = true }
-serde_urlencoded = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys = { workspace = true, optional = true }
+# Token encryption / VS Code Copilot injection
+aes.workspace = true
+aes-gcm.workspace = true
+cbc.workspace = true
+pbkdf2.workspace = true
+sha1.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, optional = true }
-junction = { workspace = true, optional = true }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+junction.workspace = true

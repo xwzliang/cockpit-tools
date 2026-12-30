@@ -1,9 +1,10 @@
 mod commands;
 pub mod error;
 mod host_runtime;
-mod models;
+pub use cockpit_core::models;
 mod modules;
-mod utils;
+mod oauth_windows;
+pub use cockpit_core::utils;
 
 use modules::config::CloseWindowBehavior;
 use modules::logger;
