@@ -4,7 +4,7 @@ use colored::*;
 use tabled::{Table, Tabled};
 
 #[derive(Parser)]
-#[command(author, version, about = "Cockpit Tools CLI", long_about = None)]
+#[command(name = "cockpit", author, version, about = "Cockpit Tools CLI", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -43,8 +43,7 @@ struct AccountDisplay {
     tags: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -92,17 +91,20 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             "copilot" | "github_copilot" => {
-                println!("{} GitHub Copilot switch is partially implemented in CLI. Use GUI for full instance sync.", "Info:".yellow());
+                println!(
+                    "{} GitHub Copilot switch is partially implemented in CLI. Use GUI for full instance sync.",
+                    "Info:".yellow()
+                );
             }
             _ => println!("{} Unknown platform: {}", "Error:".red(), platform),
         },
-        Some(Commands::Quota { platform }) => match platform.to_lowercase().as_str() {
-            _ => println!(
+        Some(Commands::Quota { platform }) => {
+            println!(
                 "{} Quota command not yet implemented for {}",
                 "Info:".yellow(),
                 platform
-            ),
-        },
+            );
+        }
         None => {
             println!("Welcome to Cockpit CLI! Use --help for commands.");
         }

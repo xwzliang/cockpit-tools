@@ -2427,24 +2427,16 @@ fn persist_user_config(config: &UserConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn acquire_config_file_lock(path: &Path) -> Result<fs::File, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {}", error))?;
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(path)
-        .map_err(|error| format!("打开配置锁文件失败: {}", error))?;
-    file.lock()
-        .map_err(|error| format!("锁定配置文件失败: {}", error))?;
-    Ok(file)
+fn acquire_config_file_lock(
+    path: &Path,
+) -> Result<cockpit_core::store_lock::StoreFileLock, String> {
+    cockpit_core::store_lock::StoreFileLock::lock_blocking(path)
+        .map_err(|error| format!("锁定配置文件失败: {}", error))
 }
 
 fn load_latest_user_config_with_lock(
     _cached: &UserConfig,
-) -> Result<(UserConfig, fs::File), String> {
+) -> Result<(UserConfig, cockpit_core::store_lock::StoreFileLock), String> {
     let lock_path = get_data_dir()?.join(USER_CONFIG_LOCK_FILE);
     let guard = acquire_config_file_lock(&lock_path)?;
     let latest = load_user_config()?;
@@ -2659,7 +2651,7 @@ mod tests {
         config_path: &Path,
         lock_path: &Path,
         cached: &UserConfig,
-    ) -> Result<(UserConfig, fs::File), String> {
+    ) -> Result<(UserConfig, cockpit_core::store_lock::StoreFileLock), String> {
         let guard = acquire_config_file_lock(lock_path)?;
         let latest = if config_path.exists() {
             load_test_config(config_path)

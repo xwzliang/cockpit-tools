@@ -1,5 +1,6 @@
 mod commands;
 pub mod error;
+mod host_runtime;
 mod models;
 mod modules;
 mod utils;
@@ -375,8 +376,11 @@ pub fn run() {
                 current_exe
             ));
 
-            // 存储全局 AppHandle
+            // 存储全局 AppHandle 并注册跨宿主 HostRuntime
             let _ = APP_HANDLE.set(app.handle().clone());
+            cockpit_core::host_runtime::init_host_runtime(std::sync::Arc::new(
+                host_runtime::TauriHostRuntime::new(app.handle().clone()),
+            ));
             modules::renderer_recovery::start(app.handle());
 
             if let Err(err) = modules::app_lifecycle::install_system_shutdown_listener() {

@@ -3,15 +3,18 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum AppError {
+    #[cfg(feature = "legacy-fork")]
     #[error("Database error: {0}")]
     Database(#[from] rusqlite::Error),
 
+    #[cfg(feature = "legacy-fork")]
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[cfg(feature = "legacy-fork")]
     #[error("Tauri error: {0}")]
     Tauri(#[from] tauri::Error),
 
@@ -20,6 +23,9 @@ pub enum AppError {
 
     #[error("Account error: {0}")]
     Account(String),
+
+    #[error("Store lock error: {0}")]
+    StoreLock(#[from] crate::store_lock::StoreLockError),
 
     #[error("File corrupted: {file_name}")]
     FileCorrupted {
