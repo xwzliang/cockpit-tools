@@ -17,9 +17,11 @@ use crate::commands::{
     codex_suite::{AutoResumeCmd, LocalAccessCmd, PelicanCmd, QueueCmd, SessionCmd, WakeupCmd},
     config::ConfigCmd,
     daemon::DaemonCmd,
+    extras::{AnnounceCmd, ImportCmd, RelayCmd, RemoteConfigCmd, UpdateCmd},
     group::GroupCmd,
     instance::InstanceCmd,
     logs::LogsCmd,
+    mfa::MfaCmd,
     ssh::SshCmd,
     system::SystemCmd,
 };
@@ -167,6 +169,36 @@ pub enum Commands {
     Wakeup {
         #[command(subcommand)]
         action: WakeupCmd,
+    },
+    /// Local 2FA / TOTP vault (RFC 6238; optional `--features qr` for image scan)
+    Mfa {
+        #[command(subcommand)]
+        action: MfaCmd,
+    },
+    /// Manage API relay keys (apikey_fun_keys.json)
+    Relay {
+        #[command(subcommand)]
+        action: RelayCmd,
+    },
+    /// Check updates, release history, and auto-check policy
+    Update {
+        #[command(subcommand)]
+        action: UpdateCmd,
+    },
+    /// Announcements and sponsor module state
+    Announce {
+        #[command(subcommand)]
+        action: AnnounceCmd,
+    },
+    /// Remote configuration state and refresh
+    RemoteConfig {
+        #[command(subcommand)]
+        action: RemoteConfigCmd,
+    },
+    /// External URL import and local IDE auto-import scan
+    Import {
+        #[command(subcommand)]
+        action: ImportCmd,
     },
     /// Inspect and update all 186 UserConfig fields and auxiliary settings stores
     Config {
@@ -557,6 +589,19 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
         }
         Some(Commands::Wakeup { action }) => {
             ("wakeup", commands::codex_suite::run_wakeup(ctx, action))
+        }
+        Some(Commands::Mfa { action }) => ("mfa", commands::mfa::run(ctx, action)),
+        Some(Commands::Relay { action }) => ("relay", commands::extras::run_relay(ctx, action)),
+        Some(Commands::Update { action }) => ("update", commands::extras::run_update(ctx, action)),
+        Some(Commands::Announce { action }) => {
+            ("announce", commands::extras::run_announce(ctx, action).await)
+        }
+        Some(Commands::RemoteConfig { action }) => (
+            "remote-config",
+            commands::extras::run_remote_config(ctx, action).await,
+        ),
+        Some(Commands::Import { action }) => {
+            ("import", commands::extras::run_import(ctx, action).await)
         }
         Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action)),
         Some(Commands::Logs { action }) => ("logs", commands::logs::run(ctx, action)),
