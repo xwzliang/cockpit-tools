@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
 
 const TASK_QUEUE_FILE: &str = "codex_task_queue.json";
 const TASK_QUEUE_CONFIG_FILE: &str = "codex_task_queue_config.json";
@@ -1718,16 +1717,16 @@ async fn launch_task(task: &mut CodexQueuedTask, steer_only: bool) -> Result<boo
     }
 }
 
-pub async fn run_queue_dispatcher_step(app: Option<&AppHandle>) -> Result<(), String> {
+pub async fn run_queue_dispatcher_step() -> Result<(), String> {
     // Skip overlapping scheduler ticks, but let queued edits acquire this lock
     // before a later tick. The Tokio guard is Send and may cross awaits.
     let Ok(_dispatch_guard) = dispatch_edit_lock().try_lock() else {
         return Ok(());
     };
-    run_queue_dispatcher_step_inner(app).await
+    run_queue_dispatcher_step_inner().await
 }
 
-async fn run_queue_dispatcher_step_inner(app: Option<&AppHandle>) -> Result<(), String> {
+async fn run_queue_dispatcher_step_inner() -> Result<(), String> {
     let (mut tasks, config) = {
         let _guard = queue_lock().lock().unwrap();
         (load_tasks(), load_queue_config())
@@ -2134,9 +2133,7 @@ async fn run_queue_dispatcher_step_inner(app: Option<&AppHandle>) -> Result<(), 
     if updated {
         let _guard = queue_lock().lock().unwrap();
         save_tasks(&tasks)?;
-        if let Some(app_handle) = app {
-            let _ = app_handle.emit("codex://task-queue-updated", ());
-        }
+        cockpit_core::host_runtime::emit("codex://task-queue-updated", &());
     }
 
     Ok(())

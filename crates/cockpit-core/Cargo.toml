@@ -17,7 +17,6 @@ legacy-fork = [
     "dep:anyhow",
     "dep:dirs",
     "dep:reqwest",
-    "dep:tokio",
     "dep:tracing",
     "dep:uuid",
     "dep:url",
@@ -65,12 +64,12 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
+tokio.workspace = true
 
 # Transitional legacy-fork dependencies (removed once Phase 0b completes)
 anyhow = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

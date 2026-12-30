@@ -3,7 +3,6 @@ use chrono::{DateTime, Datelike, Local, TimeZone};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use tauri::AppHandle;
 use tokio::time::sleep;
 
 static STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
@@ -197,7 +196,6 @@ fn unmark_running(task_id: &str) {
 }
 
 pub async fn run_task_now(
-    app: Option<&AppHandle>,
     task_id: &str,
     trigger_type: &str,
     run_id: Option<String>,
@@ -214,7 +212,6 @@ pub async fn run_task_now(
         task_name: Some(task.name.clone()),
     };
     let result = codex_wakeup::run_batch(
-        app,
         task.account_ids.clone(),
         task.prompt.clone(),
         codex_wakeup::CodexWakeupExecutionConfig {
@@ -239,7 +236,6 @@ pub async fn run_task_now(
 }
 
 pub async fn run_enabled_tasks_now(
-    app: Option<&AppHandle>,
     trigger_type: &str,
 ) -> Result<u32, String> {
     let state = codex_wakeup::load_state_for_scheduler()?;
@@ -257,7 +253,6 @@ pub async fn run_enabled_tasks_now(
     };
 
     if normalized_trigger == "startup" {
-        let app_handle = app.cloned();
         let startup_tasks: Vec<(String, i32)> = state
             .tasks
             .into_iter()
@@ -272,9 +267,8 @@ pub async fn run_enabled_tasks_now(
 
         for (task_id, delay_minutes) in &startup_tasks {
             let task_id = task_id.clone();
-            let app_handle = app_handle.clone();
             let delay_seconds = (*delay_minutes as u64) * 60;
-            tauri::async_runtime::spawn(async move {
+            cockpit_core::runtime::spawn(async move {
                 if delay_seconds > 0 {
                     sleep(Duration::from_secs(delay_seconds)).await;
                 }
@@ -297,7 +291,7 @@ pub async fn run_enabled_tasks_now(
                     return;
                 }
 
-                if let Err(err) = run_task_now(app_handle.as_ref(), &task_id, "startup", None).await
+                if let Err(err) = run_task_now(&task_id, "startup", None).await
                 {
                     logger::log_warn(&format!(
                         "[CodexWakeup] 启动后执行任务失败: task_id={}, error={}",
@@ -315,7 +309,7 @@ pub async fn run_enabled_tasks_now(
             continue;
         }
 
-        match run_task_now(app, &task.id, normalized_trigger, None).await {
+        match run_task_now(&task.id, normalized_trigger, None).await {
             Ok(_) => {
                 started_count += 1;
             }
@@ -331,7 +325,7 @@ pub async fn run_enabled_tasks_now(
     Ok(started_count)
 }
 
-pub fn trigger_startup_tasks_if_needed(app: AppHandle) {
+pub fn trigger_startup_tasks_if_needed() {
     let state = match codex_wakeup::load_state_for_scheduler() {
         Ok(state) => state,
         Err(err) => {
@@ -363,8 +357,8 @@ pub fn trigger_startup_tasks_if_needed(app: AppHandle) {
         return;
     }
 
-    tauri::async_runtime::spawn(async move {
-        match run_enabled_tasks_now(Some(&app), "startup").await {
+    cockpit_core::runtime::spawn(async move {
+        match run_enabled_tasks_now("startup").await {
             Ok(started) => {
                 if started > 0 {
                     logger::log_info(&format!(
@@ -380,7 +374,7 @@ pub fn trigger_startup_tasks_if_needed(app: AppHandle) {
     });
 }
 
-async fn run_scheduler_once(app: &AppHandle) {
+async fn run_scheduler_once() {
     let state = match codex_wakeup::load_state_for_scheduler() {
         Ok(state) => state,
         Err(err) => {
@@ -409,9 +403,8 @@ async fn run_scheduler_once(app: &AppHandle) {
             "scheduled"
         }
         .to_string();
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let result = run_task_now(Some(&app_handle), &task_id, &trigger_type, None).await;
+        cockpit_core::runtime::spawn(async move {
+            let result = run_task_now(&task_id, &trigger_type, None).await;
             if let Err(err) = result {
                 logger::log_warn(&format!(
                     "[CodexWakeup] 调度任务执行失败: task_id={}, error={}",
@@ -422,26 +415,25 @@ async fn run_scheduler_once(app: &AppHandle) {
     }
 }
 
-pub fn ensure_started(app: AppHandle) {
+pub fn ensure_started() {
     let mut started = lock_or_recover(started_flag(), "codex wakeup scheduler started lock");
     if *started {
         return;
     }
     *started = true;
 
-    let app_for_queue = app.clone();
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         loop {
-            let _ = crate::modules::codex_task_queue::run_queue_dispatcher_step(Some(&app_for_queue)).await;
+            let _ = crate::modules::codex_task_queue::run_queue_dispatcher_step().await;
             sleep(Duration::from_secs(5)).await;
         }
     });
 
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         loop {
-            run_scheduler_once(&app).await;
-            crate::modules::codex_auto_resume::check_and_auto_resume(&app).await;
-            crate::modules::codex_auto_resume::check_and_auto_apply_expiring_resets(&app).await;
+            run_scheduler_once().await;
+            crate::modules::codex_auto_resume::check_and_auto_resume().await;
+            crate::modules::codex_auto_resume::check_and_auto_apply_expiring_resets().await;
             sleep(Duration::from_secs(30)).await;
         }
     });

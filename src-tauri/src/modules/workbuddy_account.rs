@@ -7,7 +7,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::Emitter;
 
 use crate::models::workbuddy::{
     WorkbuddyAccount, WorkbuddyAccountIndex, WorkbuddyOAuthCompletePayload,
@@ -1771,23 +1770,21 @@ pub fn run_quota_alert_if_needed() -> Result<(), String> {
 
         if should_alert {
             last_sent.insert(cooldown_key, now);
-            if let Some(app) = crate::get_app_handle() {
-                let msg = account
-                    .dosage_notify_zh
-                    .as_deref()
-                    .or(account.dosage_notify_en.as_deref())
-                    .unwrap_or("配额即将耗尽");
+            let msg = account
+                .dosage_notify_zh
+                .as_deref()
+                .or(account.dosage_notify_en.as_deref())
+                .unwrap_or("配额即将耗尽");
 
-                let _ = app.emit(
-                    "quota:alert",
-                    serde_json::json!({
-                        "platform": "workbuddy",
-                        "accountId": account.id,
-                        "email": account.email,
-                        "message": msg,
-                    }),
-                );
-            }
+            cockpit_core::host_runtime::emit(
+                "quota:alert",
+                &serde_json::json!({
+                    "platform": "workbuddy",
+                    "accountId": account.id,
+                    "email": account.email,
+                    "message": msg,
+                }),
+            );
         }
     }
 

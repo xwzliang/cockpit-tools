@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::{watch, Notify, Semaphore};
 
 #[path = "codex_pelican_store.rs"]
@@ -124,7 +123,6 @@ struct ActiveBatch {
     retry_semaphore: Mutex<Option<Arc<Semaphore>>>,
     cancel: watch::Sender<bool>,
     done: watch::Sender<bool>,
-    app: AppHandle,
 }
 
 fn now() -> i64 {
@@ -200,9 +198,7 @@ impl ActiveBatch {
             batch.revision += 1;
             batch.clone()
         };
-        if let Err(error) = self.app.emit(EVENT, &snapshot) {
-            crate::modules::logger::log_warn(&format!("[Pelican] progress event: {error}"));
-        }
+        cockpit_core::host_runtime::emit(EVENT, &snapshot);
         Ok(snapshot)
     }
 
@@ -219,9 +215,7 @@ impl ActiveBatch {
             }
             batch.clone()
         };
-        if let Err(error) = self.app.emit(EVENT, &snapshot) {
-            crate::modules::logger::log_warn(&format!("[Pelican] progress event: {error}"));
-        }
+        cockpit_core::host_runtime::emit(EVENT, &snapshot);
         Ok(())
     }
 
@@ -231,7 +225,7 @@ impl ActiveBatch {
     }
 }
 
-pub fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, String> {
+pub fn start(mut request: StartRequest) -> Result<Batch, String> {
     let mut seen = HashSet::new();
     request
         .account_ids
@@ -300,7 +294,6 @@ pub fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, String>
         retry_semaphore: Mutex::new(None),
         cancel,
         done,
-        app,
     });
     {
         let mut active = ACTIVE.lock().map_err(|_| lock_error())?;
@@ -310,13 +303,13 @@ pub fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, String>
         }
         *active = Some(state.clone());
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         run_batch(state).await;
     });
     Ok(batch)
 }
 
-pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<Batch, String> {
+pub async fn retry(batch_id: String, item_id: String) -> Result<Batch, String> {
     let _maintenance = MAINTENANCE.lock().await;
     if let Some(job) = find_active(&batch_id)? {
         let mut wait_for_done = None;
@@ -345,9 +338,7 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
             }
         };
         if let Some((index, snapshot)) = retry {
-            if let Err(error) = job.app.emit(EVENT, &snapshot) {
-                crate::modules::logger::log_warn(&format!("[Pelican] progress event: {error}"));
-            }
+            cockpit_core::host_runtime::emit(EVENT, &snapshot);
             if let Err(error) = persist(&job).await {
                 job.pending_retries.fetch_sub(1, Ordering::AcqRel);
                 job.retry_done.notify_one();
@@ -361,7 +352,7 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
                 .clone()
                 .unwrap_or_else(|| Arc::new(Semaphore::new(1)));
             let worker = job.clone();
-            tauri::async_runtime::spawn(async move {
+            cockpit_core::runtime::spawn(async move {
                 let attempt = worker.clone();
                 let result = tokio::spawn(async move {
                     let batch = attempt.snapshot()?;
@@ -421,7 +412,6 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
         retry_semaphore: Mutex::new(None),
         cancel,
         done,
-        app,
     });
     {
         let mut active = ACTIVE.lock().map_err(|_| lock_error())?;
@@ -430,7 +420,7 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
         }
         *active = Some(state.clone());
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         run_retry(state, index).await;
     });
     Ok(retry_batch)

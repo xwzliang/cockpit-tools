@@ -106,7 +106,9 @@ pub fn save_instance_store(store: &InstanceStore) -> Result<(), String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     save_instance_store_raw(store)?;
-    crate::commands::codex_instance_gateway_watchdog::instance_store_saved(store);
+    if let Ok(json) = serde_json::to_value(store) {
+        cockpit_core::core_hooks::core_hooks().on_codex_instance_store_saved(json);
+    }
     Ok(())
 }
 

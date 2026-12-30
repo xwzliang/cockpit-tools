@@ -105,17 +105,14 @@ pub async fn import_from_files(file_paths: Vec<String>) -> Result<CodexFileImpor
 
     for (tokens, account_id_hint, label, auth_file_plan_type) in candidates {
         progress_index += 1;
-        if let Some(app_handle) = crate::get_app_handle() {
-            use tauri::Emitter;
-            let _ = app_handle.emit(
-                "codex:file-import-progress",
-                serde_json::json!({
-                    "current": progress_index,
-                    "total": total,
-                    "email": &label,
-                }),
-            );
-        }
+        cockpit_core::host_runtime::emit(
+            "codex:file-import-progress",
+            &serde_json::json!({
+                "current": progress_index,
+                "total": total,
+                "email": &label,
+            }),
+        );
 
         match upsert_account_with_hints(tokens, account_id_hint, None) {
             Ok(mut account) => {
@@ -150,17 +147,14 @@ pub async fn import_from_files(file_paths: Vec<String>) -> Result<CodexFileImpor
 
     for (content, label, auth_file_plan_type) in fallback_files {
         progress_index += 1;
-        if let Some(app_handle) = crate::get_app_handle() {
-            use tauri::Emitter;
-            let _ = app_handle.emit(
-                "codex:file-import-progress",
-                serde_json::json!({
-                    "current": progress_index,
-                    "total": total,
-                    "email": &label,
-                }),
-            );
-        }
+        cockpit_core::host_runtime::emit(
+            "codex:file-import-progress",
+            &serde_json::json!({
+                "current": progress_index,
+                "total": total,
+                "email": &label,
+            }),
+        );
 
         match import_from_json(&content).await {
             Ok(accounts) => {

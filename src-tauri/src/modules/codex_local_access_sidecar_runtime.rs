@@ -185,7 +185,7 @@ fn schedule_sidecar_crash_recovery(process_exit: SidecarProcessExit) {
             .unwrap_or_default()
     };
 
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         if !initial_delay.is_zero() {
             tokio::time::sleep(initial_delay).await;
         }
@@ -289,7 +289,7 @@ fn schedule_sidecar_auto_restart(event: &SidecarUsageEvent) {
     let request_id = event.request_id.clone();
     let status = event.status;
     let category = event.error_category.clone().unwrap_or_default();
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         logger::log_codex_api_warn(&format!(
             "[CodexLocalAccess] 检测到 Sidecar 上游超时，自动重启 Sidecar: request_id={}, status={:?}, category={}",
             request_id, status, category
@@ -385,10 +385,7 @@ async fn update_sidecar_auth_result_health(event: &SidecarAuthResultEvent, pool_
 }
 
 fn emit_local_access_state_updated() {
-    let Some(app) = crate::get_app_handle() else {
-        return;
-    };
-    let _ = app.emit("codex-local-access-state-updated", ());
+    cockpit_core::host_runtime::emit("codex-local-access-state-updated", &());
 }
 
 const UNSCOPED_ACCOUNT_POOL_HEALTH_KEY: &str = "__unscoped__";
@@ -756,7 +753,7 @@ pub fn notify_account_credentials_updated(account: &CodexAccount) {
     }
     emit_local_access_state_updated();
     let account_id = account.id.clone();
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         reset_scheduler_state_after_credentials_update(account_id).await;
     });
 }

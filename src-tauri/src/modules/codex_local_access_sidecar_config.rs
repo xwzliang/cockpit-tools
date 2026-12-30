@@ -2148,7 +2148,7 @@ async fn prepare_sidecar_launch_config(
     let default_service_tier = api_service_default_service_tier()?;
     let collection = collection.clone();
     let base_dir = local_access_sidecar_dir()?;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         prepare_sidecar_launch_config_in_dir_sync(
             &collection,
             base_dir,

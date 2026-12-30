@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
-use tauri::AppHandle;
 use tokio::sync::Notify;
 
 use crate::modules::{
@@ -50,20 +49,20 @@ impl Drop for AccountListInFlightGuard {
     }
 }
 
-pub fn ensure_started(app_handle: AppHandle) {
+pub fn ensure_started() {
     if TOKEN_KEEPER_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
 
     logger::log_info("[TokenKeeper] 后端 OAuth token 保活已启动");
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(TOKEN_KEEPER_STARTUP_DELAY_SECONDS)) => {}
             _ = TOKEN_KEEPER_CONFIG_CHANGED.notified() => {}
         }
 
         loop {
-            run_refresh_cycle(&app_handle).await;
+            run_refresh_cycle().await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(TOKEN_KEEPER_TICK_SECONDS)) => {}
                 _ = TOKEN_KEEPER_CONFIG_CHANGED.notified() => {}
@@ -72,8 +71,8 @@ pub fn ensure_started(app_handle: AppHandle) {
     });
 }
 
-pub fn notify_config_changed(app_handle: AppHandle, enabled: bool) {
-    ensure_started(app_handle);
+pub fn notify_config_changed(enabled: bool) {
+    ensure_started();
     reset_platform_scan_schedule();
     logger::log_info(&format!(
         "[TokenKeeper] 后台 OAuth token 保活设置已{}，已同步运行时状态",
@@ -98,7 +97,7 @@ where
         }
     }
 
-    let task = tauri::async_runtime::spawn_blocking(move || {
+    let task = cockpit_core::runtime::spawn_blocking(move || {
         let _in_flight_guard = AccountListInFlightGuard(platform);
         list()
     });
@@ -113,7 +112,7 @@ where
         .map_err(|e| format!("[TokenKeeper][{platform}] 后台读取账号列表失败: {e}"))?
 }
 
-async fn run_refresh_cycle(app_handle: &AppHandle) {
+async fn run_refresh_cycle() {
     if !config::get_user_config().token_keeper_enabled {
         return;
     }
@@ -131,11 +130,11 @@ async fn run_refresh_cycle(app_handle: &AppHandle) {
         refresh_platform_if_due("codebuddy_cn", refresh_due_codebuddy_cn_accounts).await;
     refreshed_any |= refresh_platform_if_due("workbuddy", refresh_due_workbuddy_accounts).await;
     refreshed_any |= refresh_platform_if_due("trae", refresh_due_trae_accounts).await;
-    refresh_platform_if_due("codex-ssh", || sync_codex_ssh_credentials(app_handle)).await;
-    refresh_platform_if_due("antigravity-ssh", || sync_antigravity_ssh_credentials(app_handle)).await;
+    refresh_platform_if_due("codex-ssh", sync_codex_ssh_credentials).await;
+    refresh_platform_if_due("antigravity-ssh", sync_antigravity_ssh_credentials).await;
 
     if refreshed_any {
-        let _ = crate::modules::tray::update_tray_menu(app_handle);
+        cockpit_core::host_runtime::request_tray_refresh();
     }
 }
 
@@ -327,13 +326,12 @@ async fn refresh_due_codex_accounts() -> bool {
     refreshed_any
 }
 
-async fn sync_codex_ssh_credentials(app_handle: &AppHandle) -> bool {
-    use tauri::Emitter;
+async fn sync_codex_ssh_credentials() -> bool {
 
     match ssh_server::refresh_synced_codex_credentials().await {
         Ok(results) => {
             for result in &results {
-                let _ = app_handle.emit("codex:ssh-sync-result", result);
+                cockpit_core::host_runtime::emit("codex:ssh-sync-result", &result);
             }
             !results.is_empty()
         }
@@ -344,13 +342,12 @@ async fn sync_codex_ssh_credentials(app_handle: &AppHandle) -> bool {
     }
 }
 
-async fn sync_antigravity_ssh_credentials(app_handle: &AppHandle) -> bool {
-    use tauri::Emitter;
+async fn sync_antigravity_ssh_credentials() -> bool {
 
     match ssh_server::refresh_synced_antigravity_credentials(TOKEN_REFRESH_LEAD_SECONDS).await {
         Ok(results) => {
             for result in &results {
-                let _ = app_handle.emit("antigravity:ssh-sync-result", result);
+                cockpit_core::host_runtime::emit("antigravity:ssh-sync-result", &result);
             }
             !results.is_empty()
         }

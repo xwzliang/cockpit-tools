@@ -1179,7 +1179,7 @@ pub async fn sync_sponsor_routes_from_announcements(
         return Ok(Default::default());
     };
     let sponsors = module.sponsors;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         crate::modules::sponsor_route_sync::sync_sponsor_routes(&sponsors)
     })
     .await

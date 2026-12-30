@@ -19,6 +19,11 @@ use tracing::info;
 /// 全局 AppHandle 存储
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
+#[tauri::command]
+fn get_pending_auto_restores() -> Vec<modules::auto_restore_countdown::PendingAutoRestore> {
+    modules::auto_restore_countdown::get_pending_auto_restores()
+}
+
 /// 获取全局 AppHandle
 pub fn get_app_handle() -> Option<&'static tauri::AppHandle> {
     APP_HANDLE.get()
@@ -344,7 +349,6 @@ pub fn run() {
             let zcode_oauth_handled = handle_zcode_oauth_deep_links(&args);
             let handled = zcode_oauth_handled
                 || modules::external_import::handle_external_import_args(
-                    app,
                     &args,
                     "single-instance",
                 );
@@ -380,6 +384,9 @@ pub fn run() {
             let _ = APP_HANDLE.set(app.handle().clone());
             cockpit_core::host_runtime::init_host_runtime(std::sync::Arc::new(
                 host_runtime::TauriHostRuntime::new(app.handle().clone()),
+            ));
+            cockpit_core::core_hooks::init_core_hooks(std::sync::Arc::new(
+                host_runtime::TauriCoreHooks::new(app.handle().clone()),
             ));
             modules::renderer_recovery::start(app.handle());
 
@@ -521,7 +528,7 @@ pub fn run() {
             {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    match modules::codex_app_injection::restore_running_profiles(app_handle) {
+                    match modules::codex_app_injection::restore_running_profiles() {
                         Ok(0) => {}
                         Ok(count) => logger::log_info(&format!(
                             "[Codex App Injection] 启动恢复完成: count={}",
@@ -538,7 +545,7 @@ pub fn run() {
             {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    modules::codex_oauth::restore_pending_oauth_listener(app_handle);
+                    modules::codex_oauth::restore_pending_oauth_listener();
                     modules::windsurf_oauth::restore_pending_oauth_listener();
                     modules::kiro_oauth::restore_pending_oauth_listener();
                     modules::trae_oauth::restore_pending_oauth_listener();
@@ -546,8 +553,8 @@ pub fn run() {
                 });
             }
 
-            modules::provider_token_keeper::ensure_started(app.handle().clone());
-            modules::auto_local_import::ensure_started(app.handle().clone());
+            modules::provider_token_keeper::ensure_started();
+            modules::auto_local_import::ensure_started();
             // 官方客户端临时登录会留下一次性 profile，成功/失败/取消都会清理；
             // 这里额外启动巡检，兜住异常退出后残留的临时目录与钥匙串条目。
             modules::codex_temp_login::ensure_cleanup_loop_started();
@@ -558,9 +565,9 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
                     modules::wakeup_scheduler::restore_state_from_disk();
-                    modules::wakeup_scheduler::ensure_started(app_handle.clone());
-                    modules::codex_wakeup_scheduler::ensure_started(app_handle.clone());
-                    modules::codex_wakeup_scheduler::trigger_startup_tasks_if_needed(app_handle);
+                    modules::wakeup_scheduler::ensure_started();
+                    modules::codex_wakeup_scheduler::ensure_started();
+                    modules::codex_wakeup_scheduler::trigger_startup_tasks_if_needed();
                 });
             }
 
@@ -592,7 +599,6 @@ pub fn run() {
                     let zcode_oauth_handled = handle_zcode_oauth_deep_links(&args);
                     let handled = zcode_oauth_handled
                         || modules::external_import::handle_external_import_args(
-                            &app_handle,
                             &args,
                             "deep-link-open-url",
                         );
@@ -616,7 +622,6 @@ pub fn run() {
                         let zcode_oauth_handled = handle_zcode_oauth_deep_links(&args);
                         let handled = zcode_oauth_handled
                             || modules::external_import::handle_external_import_args(
-                                &app_handle,
                                 &args,
                                 "deep-link-current",
                             );
@@ -670,11 +675,7 @@ pub fn run() {
             let startup_args: Vec<String> = std::env::args().collect();
             logger::log_info(&format!("[Startup] 启动参数数量: {}", startup_args.len()));
             let startup_external_import_handled =
-                modules::external_import::handle_external_import_args(
-                    &app.handle(),
-                    &startup_args,
-                    "startup",
-                );
+                modules::external_import::handle_external_import_args(&startup_args, "startup");
             logger::log_info(&format!(
                 "[Startup] 外部导入处理结果: handled={}",
                 startup_external_import_handled
@@ -686,7 +687,7 @@ pub fn run() {
             }
 
             apply_startup_minimized(&app.handle());
-            modules::workbuddy_auto_checkin::start_auto_checkin_scheduler(app.handle().clone());
+            modules::workbuddy_auto_checkin::start_auto_checkin_scheduler();
 
             Ok(())
         })
@@ -778,7 +779,7 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            modules::auto_restore_countdown::get_pending_auto_restores,
+            get_pending_auto_restores,
             commands::codex_pelican::codex_pelican_start,
             commands::codex_pelican::codex_pelican_retry,
             commands::codex_pelican::codex_pelican_active,
@@ -1642,7 +1643,6 @@ pub fn run() {
                     let zcode_oauth_handled = handle_zcode_oauth_deep_links(&args);
                     let handled = zcode_oauth_handled
                         || modules::external_import::handle_external_import_args(
-                            app_handle,
                             &args,
                             "run-event-opened",
                         );

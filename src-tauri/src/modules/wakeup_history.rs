@@ -126,7 +126,6 @@ pub fn clear_history() -> Result<(), String> {
 
 /// 记录单条状态历史（用于确认/跳过等场景）
 pub fn record_status(
-    _app: &tauri::AppHandle,
     task: &crate::modules::wakeup_scheduler::WakeupTask,
     trigger_source: &str,
     status: &str,

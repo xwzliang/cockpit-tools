@@ -153,7 +153,7 @@ pub fn open_oauth_window(app: &AppHandle, auth_url: &str, incognito: bool) -> Re
                 let callback_url = url.to_string();
                 let app = callback_app.clone();
                 logger::log_info("[ZCode OAuth] 内置授权窗口已拦截 zcode:// 回调");
-                tauri::async_runtime::spawn(async move {
+                cockpit_core::runtime::spawn(async move {
                     handle_deep_link(&callback_url).await;
                     if let Some(window) = app.get_webview_window(ZCODE_OAUTH_WINDOW_LABEL) {
                         let _ = window.close();

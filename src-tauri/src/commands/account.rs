@@ -174,7 +174,7 @@ pub async fn list_accounts() -> Result<Vec<models::Account>, String> {
 /// 从 VS Code SecretStorage 同步插件账号
 #[tauri::command]
 pub async fn sync_from_extension(app: tauri::AppHandle) -> Result<usize, String> {
-    modules::import::import_from_extension_credentials(Some(&app)).await
+    modules::import::import_from_extension_credentials().await
 }
 
 #[tauri::command]
@@ -552,7 +552,7 @@ pub(crate) async fn switch_account_legacy_antigravity(
     let resume_app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
+        crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch().await;
     });
     Ok(account)
 }
@@ -602,7 +602,7 @@ pub async fn switch_account(
                 let resume_app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
+                    crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch().await;
                 });
             }
             return result;
@@ -621,7 +621,7 @@ pub async fn switch_account(
                 let resume_app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
+                    crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch().await;
                 });
             }
             if let Err(error) = &result {
@@ -747,7 +747,7 @@ pub async fn switch_account(
     let resume_app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
+        crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch().await;
     });
 
     Ok(account)

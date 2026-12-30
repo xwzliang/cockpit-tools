@@ -15,7 +15,7 @@ pub fn start_codex_temp_login(
     app: AppHandle,
     intercept_auth_url: bool,
 ) -> Result<crate::modules::codex_temp_login::CodexTempLoginSession, String> {
-    crate::modules::codex_temp_login::start(app, intercept_auth_url)
+    crate::modules::codex_temp_login::start(intercept_auth_url)
 }
 
 /// 取消官方客户端登录（仍会关闭客户端并清理临时 profile）。
@@ -29,7 +29,7 @@ pub fn cancel_codex_temp_login(session_id: String) -> Result<(), String> {
 /// 地址由官方客户端生成并原样保存，这里只校验官方域名后交给系统浏览器。
 #[tauri::command]
 pub fn open_codex_temp_login_auth_url(app: AppHandle, url: String) -> Result<(), String> {
-    crate::modules::codex_temp_login::open_captured_auth_url(&app, url.as_str())
+    crate::modules::codex_temp_login::open_captured_auth_url(url.as_str())
 }
 
 /// 手动触发一次残留清理（正常由启动巡检与定期巡检自动完成）。

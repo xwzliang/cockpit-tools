@@ -3726,7 +3726,7 @@ fn sync_provider_gateway_runtime_auth_file(
 }
 
 pub fn sync_provider_gateway_auth_files_for_account_in_background(account: CodexAccount) {
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let targets = {
             let runtimes = provider_gateway_runtime_store().lock().await;
             runtimes
@@ -3802,7 +3802,7 @@ async fn sync_grok_upstream_auth_files_once(
             .collect::<Vec<_>>()
     };
     let global_collection = gateway_runtime().lock().await.collection.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         let mut errors = Vec::new();
         match local_access_sidecar_dir() {
             Ok(base_dir) => {
@@ -3882,7 +3882,7 @@ pub fn reload_provider_gateway_for_profile_in_background(
     if account_id.is_empty() {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let runtime_key = provider_gateway_runtime_key(&profile_dir, &account_id);
         let is_running = {
             let runtimes = provider_gateway_runtime_store().lock().await;

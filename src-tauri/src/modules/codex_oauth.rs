@@ -206,7 +206,7 @@ fn set_oauth_state(state: Option<OAuthState>) {
     persist_state_to_disk(state.as_ref());
 }
 
-fn ensure_callback_listener_for_state(app_handle: &AppHandle, state: &OAuthState) {
+fn ensure_callback_listener_for_state(state: &OAuthState) {
     if state.device_auth_id.is_some() {
         return;
     }
@@ -221,16 +221,14 @@ fn ensure_callback_listener_for_state(app_handle: &AppHandle, state: &OAuthState
             let expected_state = state.state.clone();
             let expected_login_id = state.login_id.clone();
             let callback_url = state.redirect_uri.clone();
-            let app_handle_clone = app_handle.clone();
-            let port = state.port;
+                        let port = state.port;
             tokio::spawn(async move {
                 if let Err(e) = start_callback_server(
                     port,
                     expected_state,
                     expected_login_id,
                     callback_url,
-                    app_handle_clone,
-                )
+                                )
                 .await
                 {
                     logger::log_error(&format!("OAuth 回调服务器错误: {}", e));
@@ -346,7 +344,6 @@ async fn poll_device_token(
     device_auth_id: String,
     user_code: String,
     poll_interval_seconds: u64,
-    app_handle: AppHandle,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(DEVICE_TIMEOUT_SECONDS);
     let client = match reqwest::Client::builder()
@@ -357,7 +354,6 @@ async fn poll_device_token(
         Ok(client) => client,
         Err(error) => {
             emit_device_auth_error(
-                &app_handle,
                 &login_id,
                 format!("创建 HTTP 客户端失败: {}", error),
             );
@@ -374,9 +370,9 @@ async fn poll_device_token(
         }
         if tokio::time::Instant::now() >= deadline {
             clear_oauth_state_for_login_id(&login_id);
-            let _ = app_handle.emit(
+            cockpit_core::host_runtime::emit(
                 "codex-oauth-login-timeout",
-                CodexOAuthLoginTimeoutEvent {
+                &CodexOAuthLoginTimeoutEvent {
                     login_id: login_id.clone(),
                     callback_url: DEVICE_VERIFICATION_URL.to_string(),
                     timeout_seconds: DEVICE_TIMEOUT_SECONDS,
@@ -427,8 +423,7 @@ async fn poll_device_token(
                     .trim();
                 if code.is_empty() || verifier.is_empty() || challenge.is_empty() {
                     emit_device_auth_error(
-                        &app_handle,
-                        &login_id,
+                                &login_id,
                         "Codex 设备令牌响应缺少 authorization_code/code_verifier/code_challenge"
                             .to_string(),
                     );
@@ -444,9 +439,9 @@ async fn poll_device_token(
                     state.exchange_redirect_uri = Some(DEVICE_EXCHANGE_REDIRECT_URI.to_string());
                     persist_state_to_disk(Some(state));
                     drop(guard);
-                    let _ = app_handle.emit(
+                    cockpit_core::host_runtime::emit(
                         "codex-oauth-login-completed",
-                        CodexOAuthLoginCallbackEvent { login_id },
+                        &CodexOAuthLoginCallbackEvent { login_id },
                     );
                 }
                 return;
@@ -456,8 +451,7 @@ async fn poll_device_token(
                     || response.status() == reqwest::StatusCode::NOT_FOUND => {}
             Ok(response) => {
                 emit_device_auth_error(
-                    &app_handle,
-                    &login_id,
+                        &login_id,
                     format!("Codex 设备授权轮询失败: status={}", response.status()),
                 );
                 return;
@@ -468,15 +462,15 @@ async fn poll_device_token(
     }
 }
 
-fn emit_device_auth_error(app_handle: &AppHandle, login_id: &str, error: String) {
+fn emit_device_auth_error(login_id: &str, error: String) {
     logger::log_warn(&format!(
         "Codex 设备授权失败: login_id={}, error={}",
         login_id, error
     ));
     clear_oauth_state_for_login_id(login_id);
-    let _ = app_handle.emit(
+    cockpit_core::host_runtime::emit(
         "codex-device-auth-error",
-        CodexDeviceAuthErrorEvent {
+        &CodexDeviceAuthErrorEvent {
             login_id: login_id.to_string(),
             error,
         },
@@ -484,7 +478,6 @@ fn emit_device_auth_error(app_handle: &AppHandle, login_id: &str, error: String)
 }
 
 pub async fn start_device_auth(
-    app_handle: AppHandle,
 ) -> Result<CodexDeviceAuthStartResponse, String> {
     hydrate_oauth_state_if_missing();
     if OAUTH_STATE.lock().unwrap().is_some() {
@@ -512,7 +505,6 @@ pub async fn start_device_auth(
         device_auth_id,
         user_code.clone(),
         poll_interval_seconds,
-        app_handle,
     ));
     Ok(CodexDeviceAuthStartResponse {
         login_id,
@@ -760,7 +752,6 @@ fn clear_oauth_state_for_login_id(expected_login_id: &str) {
 }
 
 pub async fn start_oauth_login(
-    app_handle: AppHandle,
 ) -> Result<CodexOAuthLoginStartResponse, String> {
     hydrate_oauth_state_if_missing();
     {
@@ -772,7 +763,7 @@ pub async fn start_oauth_login(
                 drop(oauth_state);
                 clear_oauth_state_if_matches(&expected_state, &expected_login_id);
             } else {
-                ensure_callback_listener_for_state(&app_handle, state);
+                ensure_callback_listener_for_state(state);
                 logger::log_info(&format!(
                     "Codex OAuth 复用进行中的登录会话: login_id={}, port={}, redirect_uri={}",
                     state.login_id, state.port, state.redirect_uri
@@ -807,8 +798,7 @@ pub async fn start_oauth_login(
 
     set_oauth_state(Some(oauth_state));
 
-    let app_handle_clone = app_handle.clone();
-    let expected_state = state_token.clone();
+        let expected_state = state_token.clone();
     let expected_login_id = login_id.clone();
     let callback_url = redirect_uri.clone();
     tokio::spawn(async move {
@@ -817,8 +807,7 @@ pub async fn start_oauth_login(
             expected_state,
             expected_login_id,
             callback_url,
-            app_handle_clone,
-        )
+                )
         .await
         {
             logger::log_error(&format!("OAuth 回调服务器错误: {}", e));
@@ -838,7 +827,6 @@ async fn start_callback_server(
     expected_state: String,
     expected_login_id: String,
     callback_url: String,
-    app_handle: AppHandle,
 ) -> Result<(), String> {
     use tiny_http::{Response, Server};
 
@@ -973,15 +961,15 @@ async fn start_callback_server(
                 };
 
                 if let Some(login_id) = login_id {
-                    let _ = app_handle.emit(
+                    cockpit_core::host_runtime::emit(
                         "codex-oauth-login-completed",
-                        CodexOAuthLoginCallbackEvent { login_id },
+                        &CodexOAuthLoginCallbackEvent { login_id },
                     );
                     // 兼容新前端页面（GitHub Copilot 账号管理）使用的事件名。
                     // 目前仍复用 Codex OAuth 的后端实现，因此在这里双发事件，前端可逐步迁移。
-                    let _ = app_handle.emit(
+                    cockpit_core::host_runtime::emit(
                         "ghcp-oauth-login-completed",
-                        CodexOAuthLoginCallbackEvent {
+                        &CodexOAuthLoginCallbackEvent {
                             login_id: expected_login_id.clone(),
                         },
                     );
@@ -989,9 +977,7 @@ async fn start_callback_server(
                         "Codex OAuth 回调校验通过并已通知前端: login_id={}",
                         expected_login_id
                     ));
-                    if let Err(error) = close_oauth_window(&app_handle) {
-                        logger::log_warn(&error);
-                    }
+                    cockpit_core::host_runtime::host_runtime().close_oauth_window(OAUTH_WINDOW_LABEL);
                 }
 
                 break;
@@ -1019,17 +1005,17 @@ async fn start_callback_server(
             "Codex OAuth 已在超时后清理状态: login_id={}",
             expected_login_id
         ));
-        let _ = app_handle.emit(
+        cockpit_core::host_runtime::emit(
             "codex-oauth-login-timeout",
-            CodexOAuthLoginTimeoutEvent {
+            &CodexOAuthLoginTimeoutEvent {
                 login_id: expected_login_id.clone(),
                 callback_url: callback_url.clone(),
                 timeout_seconds: timeout.as_secs(),
             },
         );
-        let _ = app_handle.emit(
+        cockpit_core::host_runtime::emit(
             "ghcp-oauth-login-timeout",
-            CodexOAuthLoginTimeoutEvent {
+            &CodexOAuthLoginTimeoutEvent {
                 login_id: expected_login_id.clone(),
                 callback_url: callback_url.clone(),
                 timeout_seconds: timeout.as_secs(),
@@ -1041,9 +1027,7 @@ async fn start_callback_server(
             callback_url,
             timeout.as_secs()
         ));
-        if let Err(error) = close_oauth_window(&app_handle) {
-            logger::log_warn(&error);
-        }
+        cockpit_core::host_runtime::host_runtime().close_oauth_window(OAUTH_WINDOW_LABEL);
     }
 
     Ok(())
@@ -1323,14 +1307,14 @@ pub fn submit_callback_url(login_id: &str, callback_url: &str) -> Result<(), Str
     Ok(())
 }
 
-pub fn restore_pending_oauth_listener(app_handle: AppHandle) {
+pub fn restore_pending_oauth_listener() {
     hydrate_oauth_state_if_missing();
     let state = {
         let guard = OAUTH_STATE.lock().unwrap();
         guard.as_ref().cloned()
     };
     if let Some(pending) = state.as_ref() {
-        ensure_callback_listener_for_state(&app_handle, pending);
+        ensure_callback_listener_for_state(pending);
     }
 }
 

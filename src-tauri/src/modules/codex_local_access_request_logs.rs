@@ -1164,7 +1164,6 @@ fn write_request_log_reprice_updates(
 }
 
 fn emit_model_pricing_reprice_event(
-    app: &AppHandle,
     job_id: u64,
     phase: &str,
     total: u64,
@@ -1173,9 +1172,9 @@ fn emit_model_pricing_reprice_event(
     model_ids: &[String],
     message: &str,
 ) {
-    let _ = app.emit(
+    cockpit_core::host_runtime::emit(
         CODEX_LOCAL_ACCESS_MODEL_PRICING_REPRICE_EVENT,
-        json!({
+        &json!({
             "jobId": job_id,
             "phase": phase,
             "total": total,
@@ -1210,7 +1209,6 @@ async fn apply_reprice_changes_to_runtime_stats(changes: &[RequestLogRepriceChan
 }
 
 async fn queue_model_pricing_reprice(
-    app: AppHandle,
     collection: CodexLocalAccessCollection,
     model_ids: Vec<String>,
 ) {
@@ -1245,12 +1243,12 @@ async fn queue_model_pricing_reprice(
 
     if should_spawn {
         tokio::spawn(async move {
-            run_model_pricing_reprice_worker(app).await;
+            run_model_pricing_reprice_worker().await;
         });
     }
 }
 
-async fn run_model_pricing_reprice_worker(app: AppHandle) {
+async fn run_model_pricing_reprice_worker() {
     loop {
         let job = {
             let mut worker = model_pricing_reprice_worker().lock().await;
@@ -1263,7 +1261,7 @@ async fn run_model_pricing_reprice_worker(app: AppHandle) {
             job
         };
 
-        run_model_pricing_reprice_job(app.clone(), job).await;
+        run_model_pricing_reprice_job(job).await;
 
         let mut worker = model_pricing_reprice_worker().lock().await;
         if worker.pending.is_none() {
@@ -1272,7 +1270,7 @@ async fn run_model_pricing_reprice_worker(app: AppHandle) {
     }
 }
 
-async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJob) {
+async fn run_model_pricing_reprice_job(job: ModelPricingRepriceJob) {
     let mut conn = match open_local_access_logs_db() {
         Ok(conn) => conn,
         Err(error) => {
@@ -1281,8 +1279,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
                 error
             ));
             emit_model_pricing_reprice_event(
-                &app,
-                job.job_id,
+job.job_id,
                 "failed",
                 0,
                 0,
@@ -1306,8 +1303,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
                 error
             ));
             emit_model_pricing_reprice_event(
-                &app,
-                job.job_id,
+job.job_id,
                 "failed",
                 0,
                 0,
@@ -1326,8 +1322,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
                 error
             ));
             emit_model_pricing_reprice_event(
-                &app,
-                job.job_id,
+job.job_id,
                 "failed",
                 0,
                 0,
@@ -1343,8 +1338,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
     let mut updated = 0_u64;
     let mut all_changes = Vec::new();
     emit_model_pricing_reprice_event(
-        &app,
-        job.job_id,
+job.job_id,
         "started",
         total,
         processed,
@@ -1357,8 +1351,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
         if model_pricing_reprice_has_newer_pending_job(job.job_id).await {
             apply_reprice_changes_to_runtime_stats(&all_changes).await;
             emit_model_pricing_reprice_event(
-                &app,
-                job.job_id,
+job.job_id,
                 "superseded",
                 total,
                 processed,
@@ -1383,8 +1376,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
                 ));
                 apply_reprice_changes_to_runtime_stats(&all_changes).await;
                 emit_model_pricing_reprice_event(
-                    &app,
-                    job.job_id,
+job.job_id,
                     "failed",
                     total,
                     processed,
@@ -1414,8 +1406,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
                 ));
                 apply_reprice_changes_to_runtime_stats(&all_changes).await;
                 emit_model_pricing_reprice_event(
-                    &app,
-                    job.job_id,
+job.job_id,
                     "failed",
                     total,
                     processed,
@@ -1435,8 +1426,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
         }
 
         emit_model_pricing_reprice_event(
-            &app,
-            job.job_id,
+job.job_id,
             "running",
             total,
             processed,
@@ -1453,8 +1443,7 @@ async fn run_model_pricing_reprice_job(app: AppHandle, job: ModelPricingRepriceJ
 
     apply_reprice_changes_to_runtime_stats(&all_changes).await;
     emit_model_pricing_reprice_event(
-        &app,
-        job.job_id,
+job.job_id,
         "completed",
         total,
         processed,
@@ -1938,7 +1927,7 @@ pub async fn query_local_access_usage_events(
     error_category: Option<String>,
 ) -> Result<CodexLocalAccessUsageEventPage, String> {
     ensure_runtime_loaded_without_start().await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         query_local_access_usage_events_blocking(
             page,
             page_size,
@@ -2021,7 +2010,7 @@ pub async fn query_local_access_stats_window(
     end_at: i64,
 ) -> Result<CodexLocalAccessStatsWindow, String> {
     ensure_runtime_loaded_without_start().await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         query_local_access_stats_window_blocking(start_at, end_at)
     })
     .await
@@ -2032,7 +2021,7 @@ pub async fn query_local_access_account_window_stats(
     queries: Vec<CodexLocalAccessAccountWindowQuery>,
 ) -> Result<Vec<CodexLocalAccessAccountWindowStats>, String> {
     ensure_runtime_loaded_without_start().await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         query_local_access_account_window_stats_blocking(queries)
     })
     .await

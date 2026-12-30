@@ -167,14 +167,10 @@ fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
 }
 
 pub fn resolve_auth_mode() -> AntigravityDesktopAuthMode {
-    let info = crate::commands::system::resolve_antigravity_installed_version_info_for_target(
-        Some("antigravity"),
-    )
-    .or_else(|| {
-        crate::commands::system::get_cached_antigravity_installed_version_info_for_target(Some(
-            "antigravity",
-        ))
-    });
+    let hooks = cockpit_core::core_hooks::core_hooks();
+    let info = hooks
+        .resolve_antigravity_version(Some("antigravity"))
+        .or_else(|| hooks.cached_antigravity_version(Some("antigravity")));
     let Some(info) = info else {
         modules::logger::log_warn(
             "[Antigravity Legacy Instance] 无法确认 Antigravity 安装版本，默认采用系统凭据认证模式",

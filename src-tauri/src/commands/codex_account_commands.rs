@@ -1460,7 +1460,7 @@ pub async fn switch_codex_account(
     let resume_app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        crate::modules::codex_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
+        crate::modules::codex_auto_resume::resume_checked_tasks_on_account_switch().await;
     });
 
     Ok(account)
@@ -1541,7 +1541,7 @@ async fn run_codex_post_refresh_checks(app: &AppHandle) {
     }
 
     if !switched {
-        match crate::modules::codex_auto_resume::check_and_auto_switch_for_earlier_reset(app).await {
+        match crate::modules::codex_auto_resume::check_and_auto_switch_for_earlier_reset().await {
             Ok(true) => {
                 switched = true;
                 logger::log_info("[AutoSwitch][Codex] 配额刷新后触发优先重置切号成功");
@@ -1845,7 +1845,7 @@ pub fn start_codex_batch_import_from_files(
     file_paths: Vec<String>,
     check_quota: bool,
 ) -> Result<codex_account::CodexBatchImportStartResult, String> {
-    codex_account::start_codex_batch_import_from_files(app, file_paths, check_quota)
+    codex_account::start_codex_batch_import_from_files(file_paths, check_quota)
 }
 
 #[tauri::command]
@@ -1855,7 +1855,7 @@ pub fn cancel_codex_batch_import(session_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn resume_codex_batch_import(app: AppHandle, session_id: String) -> Result<(), String> {
-    codex_account::resume_codex_batch_import(app, &session_id)
+    codex_account::resume_codex_batch_import(&session_id)
 }
 
 #[tauri::command]
@@ -1871,7 +1871,7 @@ pub async fn confirm_codex_batch_import(
     session_id: String,
     item_ids: Vec<String>,
 ) -> Result<codex_account::CodexBatchImportConfirmResult, String> {
-    let result = codex_account::confirm_codex_batch_import(&app, &session_id, &item_ids)?;
+    let result = codex_account::confirm_codex_batch_import(&session_id, &item_ids)?;
     reactivate_imported_current_if_needed(&result.imported).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(result)
@@ -2045,7 +2045,7 @@ pub async fn codex_oauth_login_start(
     app_handle: AppHandle,
 ) -> Result<codex_oauth::CodexOAuthLoginStartResponse, String> {
     logger::log_info("Codex OAuth start 命令触发");
-    let response = codex_oauth::start_oauth_login(app_handle).await?;
+    let response = codex_oauth::start_oauth_login().await?;
     logger::log_info(&format!(
         "Codex OAuth start 命令成功: login_id={}",
         response.login_id
@@ -2059,7 +2059,7 @@ pub async fn codex_oauth_device_auth_start(
     app_handle: AppHandle,
 ) -> Result<codex_oauth::CodexDeviceAuthStartResponse, String> {
     logger::log_info("Codex OAuth device-auth 命令触发");
-    codex_oauth::start_device_auth(app_handle).await
+    codex_oauth::start_device_auth().await
 }
 
 /// OAuth：在内置无痕 WebView 中打开当前授权地址
@@ -2553,7 +2553,6 @@ pub async fn codex_wakeup_test(
     cancel_scope_id: Option<String>,
 ) -> Result<codex_wakeup::CodexWakeupBatchResult, String> {
     codex_wakeup::run_batch(
-        Some(&app),
         account_ids,
         prompt,
         codex_wakeup::CodexWakeupExecutionConfig {
@@ -2578,7 +2577,7 @@ pub async fn codex_wakeup_run_task(
     task_id: String,
     run_id: Option<String>,
 ) -> Result<codex_wakeup::CodexWakeupBatchResult, String> {
-    codex_wakeup_scheduler::run_task_now(Some(&app), &task_id, "manual_task", run_id).await
+    codex_wakeup_scheduler::run_task_now(&task_id, "manual_task", run_id).await
 }
 
 #[tauri::command]
@@ -2587,7 +2586,7 @@ pub async fn codex_wakeup_run_enabled_tasks(
     trigger_type: Option<String>,
 ) -> Result<u32, String> {
     let trigger = trigger_type.unwrap_or_else(|| "startup".to_string());
-    codex_wakeup_scheduler::run_enabled_tasks_now(Some(&app), &trigger).await
+    codex_wakeup_scheduler::run_enabled_tasks_now(&trigger).await
 }
 
 /// 启动时根据配置自动恢复可见模型目录与代理接管状态

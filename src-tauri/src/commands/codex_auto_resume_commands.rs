@@ -13,7 +13,7 @@ pub async fn codex_resume_interrupted_task(
     let (_resets_at, _window, current_can_resume) =
         crate::modules::codex_auto_resume::get_current_codex_quota_resets_at();
     if !current_can_resume {
-        let _ = crate::modules::codex_auto_resume::check_and_auto_switch_for_earlier_reset(&app).await;
+        let _ = crate::modules::codex_auto_resume::check_and_auto_switch_for_earlier_reset().await;
     }
     crate::modules::codex_auto_resume::resume_task(&task, custom_prompt, "manual").await
 }

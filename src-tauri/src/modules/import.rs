@@ -3,7 +3,6 @@ use crate::modules;
 use crate::utils;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use tauri::Emitter;
 
 // ==================== 辅助结构体和函数 ====================
 
@@ -46,22 +45,18 @@ pub struct ExtensionImportProgressPayload {
 }
 
 fn emit_extension_import_progress(
-    app: Option<&tauri::AppHandle>,
     phase: &str,
     current: usize,
     total: usize,
     email: Option<&str>,
 ) {
-    let Some(app_handle) = app else {
-        return;
-    };
     let payload = ExtensionImportProgressPayload {
         phase: phase.to_string(),
         current,
         total,
         email: email.map(|value| value.to_string()),
     };
-    let _ = app_handle.emit("accounts:extension-import-progress", payload);
+    cockpit_core::host_runtime::emit("accounts:extension-import-progress", &payload);
 }
 
 fn is_probably_email(value: &str) -> bool {
@@ -945,16 +940,14 @@ pub async fn import_from_files_logic(file_paths: Vec<String>) -> Result<FileImpo
 
     for (index, entry) in candidates.into_iter().enumerate() {
         // 发送进度事件
-        if let Some(app_handle) = crate::get_app_handle() {
-            let _ = app_handle.emit(
-                "accounts:file-import-progress",
-                serde_json::json!({
-                    "current": index + 1,
-                    "total": total,
-                    "email": entry.email.as_deref().unwrap_or(""),
-                }),
-            );
-        }
+        cockpit_core::host_runtime::emit(
+            "accounts:file-import-progress",
+            &serde_json::json!({
+                "current": index + 1,
+                "total": total,
+                "email": entry.email.as_deref().unwrap_or(""),
+            }),
+        );
 
         // 使用 refresh_token 获取 access_token
         match modules::oauth::refresh_access_token(&entry.refresh_token).await {
@@ -1150,9 +1143,7 @@ fn extract_import_entry(
 }
 
 /// 从 VS Code SecretStorage 导入插件账号
-pub async fn import_from_extension_credentials(
-    app: Option<&tauri::AppHandle>,
-) -> Result<usize, String> {
+pub async fn import_from_extension_credentials() -> Result<usize, String> {
     let parsed_accounts = load_extension_credentials_from_secret_storage()?;
 
     if parsed_accounts.is_empty() {
@@ -1173,7 +1164,8 @@ pub async fn import_from_extension_credentials(
 
     for (index, (key, item)) in candidates.into_iter().enumerate() {
         let email = item.email.unwrap_or_else(|| key.clone());
-        emit_extension_import_progress(app, "import", index + 1, total_candidates, Some(&email));
+        emit_extension_import_progress(
+"import", index + 1, total_candidates, Some(&email));
         let refresh_token = match item.refresh_token {
             Some(token) if !token.trim().is_empty() => token,
             _ => continue,
@@ -1229,8 +1221,7 @@ pub async fn import_from_extension_credentials(
             }
         };
         emit_extension_import_progress(
-            app,
-            "quota",
+"quota",
             index + 1,
             total_refresh,
             Some(&account.email),

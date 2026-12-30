@@ -594,7 +594,7 @@ pub async fn claude_desktop_login_start(
     progress_id: Option<String>,
 ) -> Result<ClaudeDesktopLoginStartResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        claude_account::start_desktop_login(Some(app), progress_id)
+        claude_account::start_desktop_login(progress_id)
     })
     .await
     .map_err(|error| format!("启动 Claude 登录任务失败: {}", error))?

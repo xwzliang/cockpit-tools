@@ -2169,19 +2169,16 @@ fn ensure_codex_batch_import_session_loaded(session_id: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn emit_codex_batch_import_progress(app: &tauri::AppHandle, payload: CodexBatchImportProgress) {
-    use tauri::Emitter;
-    let _ = app.emit("codex:batch-import-progress", payload);
+fn emit_codex_batch_import_progress(payload: CodexBatchImportProgress) {
+    cockpit_core::host_runtime::emit("codex:batch-import-progress", &payload);
 }
 
-fn emit_codex_batch_import_completed(app: &tauri::AppHandle, payload: CodexBatchImportPreview) {
-    use tauri::Emitter;
-    let _ = app.emit("codex:batch-import-completed", payload);
+fn emit_codex_batch_import_completed(payload: CodexBatchImportPreview) {
+    cockpit_core::host_runtime::emit("codex:batch-import-completed", &payload);
 }
 
-fn emit_codex_batch_import_preview(app: &tauri::AppHandle, payload: CodexBatchImportPreview) {
-    use tauri::Emitter;
-    let _ = app.emit("codex:batch-import-preview", payload);
+fn emit_codex_batch_import_preview(payload: CodexBatchImportPreview) {
+    cockpit_core::host_runtime::emit("codex:batch-import-preview", &payload);
 }
 
 fn codex_batch_import_preview_from_session(
@@ -2741,7 +2738,6 @@ async fn build_codex_batch_import_item(
 }
 
 async fn run_codex_batch_import_scan(
-    app: tauri::AppHandle,
     session_id: String,
     file_paths: Vec<String>,
     check_quota: bool,
@@ -2837,10 +2833,10 @@ async fn run_codex_batch_import_scan(
     if let Some(session) = session_snapshot {
         save_codex_batch_import_session_snapshot_best_effort(&session_id, &session);
     }
-    run_codex_batch_import_resume(app, session_id).await;
+    run_codex_batch_import_resume(session_id).await;
 }
 
-async fn run_codex_batch_import_resume(app: tauri::AppHandle, session_id: String) {
+async fn run_codex_batch_import_resume(session_id: String) {
     let (cancel, check_quota, source_items, start_index, mut items, total, session_snapshot) = {
         let mut sessions = CODEX_BATCH_IMPORT_SESSIONS.lock().unwrap();
         let Some(session) = sessions.get_mut(&session_id) else {
@@ -2861,8 +2857,7 @@ async fn run_codex_batch_import_resume(app: tauri::AppHandle, session_id: String
     save_codex_batch_import_session_snapshot_best_effort(&session_id, &session_snapshot);
 
     emit_codex_batch_import_progress(
-        &app,
-        codex_batch_import_progress_from_items(
+codex_batch_import_progress_from_items(
             &session_id,
             "scanning",
             check_quota,
@@ -2901,8 +2896,7 @@ async fn run_codex_batch_import_resume(app: tauri::AppHandle, session_id: String
             save_codex_batch_import_session_snapshot_best_effort(&session_id, &session);
         }
         emit_codex_batch_import_progress(
-            &app,
-            codex_batch_import_progress_from_items(
+codex_batch_import_progress_from_items(
                 &session_id,
                 "scanning",
                 check_quota,
@@ -2919,7 +2913,7 @@ async fn run_codex_batch_import_resume(app: tauri::AppHandle, session_id: String
                 .map(|session| codex_batch_import_preview_from_session(&session_id, session))
         };
         if let Some(preview) = preview {
-            emit_codex_batch_import_preview(&app, preview);
+            emit_codex_batch_import_preview(preview);
         }
     }
 
@@ -2958,11 +2952,10 @@ async fn run_codex_batch_import_resume(app: tauri::AppHandle, session_id: String
         )
     };
     save_codex_batch_import_session_snapshot_best_effort(&session_id, &session_snapshot);
-    emit_codex_batch_import_completed(&app, preview);
+    emit_codex_batch_import_completed(preview);
 }
 
 pub fn start_codex_batch_import_from_files(
-    app: tauri::AppHandle,
     file_paths: Vec<String>,
     check_quota: bool,
 ) -> Result<CodexBatchImportStartResult, String> {
@@ -2988,8 +2981,8 @@ pub fn start_codex_batch_import_from_files(
         sessions.insert(session_id.clone(), session);
     }
     let task_session_id = session_id.clone();
-    tauri::async_runtime::spawn(async move {
-        run_codex_batch_import_scan(app, task_session_id, file_paths, check_quota).await;
+    cockpit_core::runtime::spawn(async move {
+        run_codex_batch_import_scan(task_session_id, file_paths, check_quota).await;
     });
     Ok(CodexBatchImportStartResult { session_id })
 }
@@ -3009,7 +3002,7 @@ pub fn cancel_codex_batch_import(session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resume_codex_batch_import(app: tauri::AppHandle, session_id: &str) -> Result<(), String> {
+pub fn resume_codex_batch_import(session_id: &str) -> Result<(), String> {
     {
         ensure_codex_batch_import_session_loaded(session_id)?;
         let mut sessions = CODEX_BATCH_IMPORT_SESSIONS.lock().unwrap();
@@ -3030,8 +3023,8 @@ pub fn resume_codex_batch_import(app: tauri::AppHandle, session_id: &str) -> Res
     }
 
     let task_session_id = session_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        run_codex_batch_import_resume(app, task_session_id).await;
+    cockpit_core::runtime::spawn(async move {
+        run_codex_batch_import_resume(task_session_id).await;
     });
     Ok(())
 }
@@ -3046,7 +3039,6 @@ pub fn get_codex_batch_import_preview(session_id: &str) -> Result<CodexBatchImpo
 }
 
 pub fn confirm_codex_batch_import(
-    app: &tauri::AppHandle,
     session_id: &str,
     item_ids: &[String],
 ) -> Result<CodexBatchImportConfirmResult, String> {
@@ -3078,8 +3070,7 @@ pub fn confirm_codex_batch_import(
     let total = cached_items.len();
     let mut processed = 0usize;
     emit_codex_batch_import_progress(
-        app,
-        CodexBatchImportProgress {
+CodexBatchImportProgress {
             session_id: session_id.to_string(),
             phase: "importing".to_string(),
             check_quota: session_snapshot.check_quota,
@@ -3108,8 +3099,7 @@ pub fn confirm_codex_batch_import(
             });
             processed += 1;
             emit_codex_batch_import_progress(
-                app,
-                CodexBatchImportProgress {
+CodexBatchImportProgress {
                     session_id: session_id.to_string(),
                     phase: "importing".to_string(),
                     check_quota: session_snapshot.check_quota,
@@ -3170,8 +3160,7 @@ pub fn confirm_codex_batch_import(
         }
         processed += 1;
         emit_codex_batch_import_progress(
-            app,
-            CodexBatchImportProgress {
+CodexBatchImportProgress {
                 session_id: session_id.to_string(),
                 phase: "importing".to_string(),
                 check_quota: session_snapshot.check_quota,

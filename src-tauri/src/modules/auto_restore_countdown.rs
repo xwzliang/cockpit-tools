@@ -4,7 +4,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use tauri::Emitter;
 
 #[derive(Clone, Serialize)]
 pub struct PendingAutoRestore {
@@ -19,14 +18,11 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 fn state() -> &'static Mutex<HashMap<(String, String), Entry>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
-#[tauri::command]
 pub fn get_pending_auto_restores() -> Vec<PendingAutoRestore> {
     state().lock().unwrap_or_else(|e| e.into_inner()).values().map(|entry| entry.pending.clone()).collect()
 }
 fn emit_changed() {
-    if let Some(app) = crate::get_app_handle() {
-        let _ = app.emit("auto-restore://pending-changed", get_pending_auto_restores());
-    }
+    cockpit_core::host_runtime::emit("auto-restore://pending-changed", &get_pending_auto_restores());
 }
 pub fn cancel(provider: &str, task_id: &str) {
     state().lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, id), _|

@@ -49,7 +49,7 @@ pub async fn start_oauth_login(
 ) -> Result<models::Account, String> {
     modules::logger::log_info("开始 OAuth 授权流程...");
 
-    let token_res = modules::oauth_server::start_oauth_flow(app_handle.clone())
+    let token_res = modules::oauth_server::start_oauth_flow()
         .await
         .map_err(|e| {
             modules::logger::log_error(&format!("OAuth 流程失败: {}", e));
@@ -138,7 +138,7 @@ pub async fn complete_oauth_login(
 ) -> Result<models::Account, String> {
     modules::logger::log_info("完成 OAuth 授权流程...");
 
-    let token_res = modules::oauth_server::complete_oauth_flow(app_handle.clone())
+    let token_res = modules::oauth_server::complete_oauth_flow()
         .await
         .map_err(|e| {
             modules::logger::log_error(&format!("OAuth 流程失败: {}", e));
@@ -215,7 +215,7 @@ pub async fn complete_oauth_login(
 
 #[tauri::command]
 pub async fn prepare_oauth_url(app_handle: AppHandle) -> Result<String, String> {
-    modules::oauth_server::prepare_oauth_url(app_handle).await
+    modules::oauth_server::prepare_oauth_url().await
 }
 
 #[tauri::command]
@@ -223,7 +223,7 @@ pub async fn submit_oauth_callback_url(
     app_handle: AppHandle,
     callback_url: String,
 ) -> Result<(), String> {
-    modules::oauth_server::submit_oauth_callback_url(app_handle, callback_url.as_str()).await
+    modules::oauth_server::submit_oauth_callback_url(callback_url.as_str()).await
 }
 
 #[tauri::command]

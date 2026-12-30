@@ -16,7 +16,7 @@ pub async fn codex_queue_add_task(
     let task = codex_task_queue::add_task(req)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = codex_task_queue::run_queue_dispatcher_step(Some(&app_clone)).await;
+        let _ = codex_task_queue::run_queue_dispatcher_step().await;
     });
     Ok(task)
 }
@@ -48,7 +48,7 @@ pub async fn codex_queue_retry_task(app: AppHandle, task_id: String) -> Result<(
     codex_task_queue::retry_task(&task_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = codex_task_queue::run_queue_dispatcher_step(Some(&app_clone)).await;
+        let _ = codex_task_queue::run_queue_dispatcher_step().await;
     });
     Ok(())
 }
@@ -66,7 +66,7 @@ pub async fn codex_queue_update_config(
     codex_task_queue::update_config(config)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = codex_task_queue::run_queue_dispatcher_step(Some(&app_clone)).await;
+        let _ = codex_task_queue::run_queue_dispatcher_step().await;
     });
     Ok(())
 }
@@ -90,5 +90,5 @@ pub async fn codex_queue_list_threads(
 
 #[tauri::command]
 pub async fn codex_queue_trigger_dispatch(app: AppHandle) -> Result<(), String> {
-    codex_task_queue::run_queue_dispatcher_step(Some(&app)).await
+    codex_task_queue::run_queue_dispatcher_step().await
 }

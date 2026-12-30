@@ -7,10 +7,7 @@
 //! 该模块只连接实例自己的 loopback CDP 端口，不修改官方 app.asar，
 //! 也不修改官方额度或速度逻辑。额度以独立的小字段显示在 composer 操作栏下方。
 
-use crate::commands::codex::{
-    codex_model_provider_deepseek_balance_url, query_deepseek_balance_snapshot,
-    DeepSeekBalanceSnapshot,
-};
+use cockpit_core::core_hooks::DeepSeekBalanceInfo as DeepSeekBalanceSnapshot;
 use crate::models::codex::CodexAccount;
 use crate::modules::{
     app_lifecycle, codex_account, codex_local_access, codex_quota, config, i18n, logger,
@@ -30,7 +27,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 #[cfg(not(target_os = "macos"))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
@@ -66,11 +62,11 @@ pub struct CodexAppInjectionLaunch {
 }
 
 struct InjectionRuntime {
-    task: tauri::async_runtime::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct AuthDiagnosticRuntime {
-    task: tauri::async_runtime::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,9 +226,7 @@ fn deepseek_balance_endpoint(account: &CodexAccount) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
-    codex_model_provider_deepseek_balance_url(base_url)
-        .ok()
-        .flatten()
+    cockpit_core::core_hooks::core_hooks().deepseek_balance_url(base_url)
 }
 
 fn bind_uses_deepseek_balance_injection(bind_account_id: Option<&str>) -> bool {
@@ -466,7 +460,7 @@ fn remote_debugging_port_for_pid(pid: u32) -> Option<u16> {
     remote_debugging_port_from_command_line(&command_line)
 }
 
-pub fn restore_running_profiles(app: AppHandle) -> Result<usize, String> {
+pub fn restore_running_profiles() -> Result<usize, String> {
     let store = crate::modules::codex_instance::load_instance_store()?;
     let default_dir = crate::modules::codex_instance::get_default_codex_home()?;
     let process_entries = crate::modules::process::collect_codex_process_entries();
@@ -523,7 +517,6 @@ pub fn restore_running_profiles(app: AppHandle) -> Result<usize, String> {
         };
         let injection_enabled = should_enable_injection(bind_account_id.as_deref());
         start_for_profile(
-            app.clone(),
             instance_id.clone(),
             profile_dir,
             Some(port),
@@ -580,7 +573,6 @@ pub fn stop_all() {
 }
 
 fn start_auth_diagnostics_for_profile(
-    app: AppHandle,
     instance_id: &str,
     profile_dir: &Path,
     port: u16,
@@ -592,7 +584,7 @@ fn start_auth_diagnostics_for_profile(
     let profile_key_for_task = key.clone();
     let profile_dir_for_task = profile_dir.to_path_buf();
     let bind_account_id = bind_account_id.map(str::to_string);
-    let task = tauri::async_runtime::spawn(async move {
+    let task = cockpit_core::runtime::spawn(async move {
         logger::log_codex_auth_diagnostic(&format!(
             "[Codex Auth Diagnostic] started: instance_id={}, profile={}, port={}, bind_account_id={}",
             instance_id,
@@ -601,7 +593,6 @@ fn start_auth_diagnostics_for_profile(
             bind_account_id.as_deref().unwrap_or(""),
         ));
         run_auth_diagnostic_loop(
-            app,
             instance_id,
             profile_key_for_task,
             profile_dir_for_task,
@@ -616,7 +607,6 @@ fn start_auth_diagnostics_for_profile(
 }
 
 pub fn start_for_profile(
-    app: AppHandle,
     instance_id: String,
     profile_dir: PathBuf,
     port: Option<u16>,
@@ -625,7 +615,6 @@ pub fn start_for_profile(
     let Some(port) = port else { return };
     if auth_observation_enabled(bind_account_id.as_deref()) {
         start_auth_diagnostics_for_profile(
-            app.clone(),
             &instance_id,
             &profile_dir,
             port,
@@ -639,8 +628,8 @@ pub fn start_for_profile(
     let key = profile_key(&profile_dir);
     let task_profile = profile_dir.clone();
     let task_bind = bind_account_id.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        run_injection_loop(app, instance_id, task_profile, port, task_bind).await;
+    let task = cockpit_core::runtime::spawn(async move {
+        run_injection_loop(instance_id, task_profile, port, task_bind).await;
     });
     if let Ok(mut items) = runtimes().lock() {
         items.insert(key, InjectionRuntime { task });
@@ -889,7 +878,12 @@ async fn fetch_deepseek_balance(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
-    match query_deepseek_balance_snapshot(client, &url, api_key).await {
+    let base_url = account.api_base_url.as_deref().unwrap_or("");
+    let _ = url;
+    match cockpit_core::core_hooks::core_hooks()
+        .query_deepseek_balance(base_url, api_key)
+        .await
+    {
         Ok(snapshot) => Some(snapshot),
         Err(error) => {
             logger::log_warn(&format!(
@@ -3183,7 +3177,6 @@ fn auth_diagnostic_observation(
 }
 
 async fn run_auth_diagnostic_loop(
-    app: AppHandle,
     instance_id: String,
     profile_key: String,
     profile_dir: PathBuf,
@@ -3323,7 +3316,7 @@ async fn run_auth_diagnostic_loop(
             for target in targets.iter().cloned() {
                 let instance_id = instance_id.clone();
                 let profile_key = profile_key.clone();
-                tauri::async_runtime::spawn(async move {
+                cockpit_core::runtime::spawn(async move {
                     let _ = monitor_cdp_target(&instance_id, &profile_key, &target).await;
                 });
             }
@@ -3439,9 +3432,9 @@ async fn run_auth_diagnostic_loop(
                     {
                         Ok(()) => {
                             launch_recorded = true;
-                            let _ = app.emit(
+                            cockpit_core::host_runtime::emit(
                                 "accounts:changed",
-                                json!({
+                                &                                json!({
                                     "platformId": "codex",
                                     "accountId": account_id,
                                     "reason": "client-auth-launch",
@@ -3474,9 +3467,9 @@ async fn run_auth_diagnostic_loop(
                         ));
                         // 仅在状态发生变化时通知前端，避免 30 秒重试周期反复触发账号列表刷新。
                         if status_changed {
-                            let _ = app.emit(
+                            cockpit_core::host_runtime::emit(
                                 "accounts:changed",
-                                json!({
+                                &                                json!({
                                     "platformId": "codex",
                                     "accountId": account_id,
                                     "reason": "client-auth-observation",
@@ -3506,7 +3499,6 @@ async fn run_auth_diagnostic_loop(
 include!("codex_app_injection_quota.rs");
 
 async fn run_injection_loop(
-    app: AppHandle,
     _instance_id: String,
     profile_dir: PathBuf,
     port: u16,
@@ -3617,7 +3609,7 @@ async fn run_injection_loop(
                 if let (Some(account_id), Some(model)) = (account_id, pending_model) {
                     let profile_dir = profile_dir.clone();
                     let applied_model = model.clone();
-                    match tauri::async_runtime::spawn_blocking(move || {
+                    match cockpit_core::runtime::spawn_blocking(move || {
                         crate::modules::codex_account::apply_deepseek_cdp_startup_model(
                             &account_id,
                             &applied_model,
@@ -3820,8 +3812,7 @@ async fn run_injection_loop(
             for target in &targets {
                 let _ = evaluate_target(target, &refreshing_script, QUOTA_SCRIPT_KIND).await;
             }
-            let app = app.clone();
-            refresh_tasks.spawn(async move { run_quota_refresh_singleflight(&app).await });
+            refresh_tasks.spawn(async move { run_quota_refresh_singleflight().await });
         }
         tokio::time::sleep(INJECTION_INTERVAL).await;
     }

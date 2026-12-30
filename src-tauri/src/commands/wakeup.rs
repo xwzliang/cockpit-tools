@@ -51,9 +51,9 @@ pub async fn wakeup_sync_state(
 ) -> Result<(), String> {
     modules::wakeup::set_official_ls_version_mode(official_ls_version_mode.as_deref())?;
     modules::wakeup_scheduler::sync_state(enabled, tasks);
-    modules::wakeup_scheduler::ensure_started(app.clone());
+    modules::wakeup_scheduler::ensure_started();
     if run_startup_tasks.unwrap_or(false) {
-        modules::wakeup_scheduler::trigger_startup_tasks_if_needed(app);
+        modules::wakeup_scheduler::trigger_startup_tasks_if_needed();
     }
     Ok(())
 }
@@ -66,7 +66,7 @@ pub async fn wakeup_run_enabled_tasks(
 ) -> Result<u32, String> {
     modules::wakeup::set_official_ls_version_mode(official_ls_version_mode.as_deref())?;
     let source = trigger_source.unwrap_or_else(|| "startup".to_string());
-    let started = modules::wakeup_scheduler::run_enabled_tasks_now(&app, &source).await;
+    let started = modules::wakeup_scheduler::run_enabled_tasks_now(&source).await;
     Ok(started as u32)
 }
 
@@ -116,7 +116,7 @@ pub async fn wakeup_verification_run_batch(
     let final_prompt = prompt.unwrap_or_else(|| "hi".to_string());
     let final_tokens = max_output_tokens.unwrap_or(0);
     modules::wakeup::set_official_ls_version_mode(official_ls_version_mode.as_deref())?;
-    modules::wakeup_verification::run_batch(&app, account_ids, &model, &final_prompt, final_tokens)
+    modules::wakeup_verification::run_batch(account_ids, &model, &final_prompt, final_tokens)
         .await
 }
 
@@ -127,7 +127,7 @@ pub fn wakeup_set_official_ls_version_mode(mode: Option<String>) -> Result<(), S
 
 #[tauri::command]
 pub async fn confirm_wakeup_task(app: AppHandle, task_id: String) -> Result<(), String> {
-    modules::wakeup_scheduler::execute_pending_confirmation(&app, &task_id).await
+    modules::wakeup_scheduler::execute_pending_confirmation(&task_id).await
 }
 
 #[tauri::command]
@@ -137,5 +137,5 @@ pub async fn cancel_wakeup_task(task_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn check_wakeup_timeouts(app: AppHandle) -> Result<(), String> {
-    modules::wakeup_scheduler::check_and_handle_timeouts(&app).await
+    modules::wakeup_scheduler::check_and_handle_timeouts().await
 }

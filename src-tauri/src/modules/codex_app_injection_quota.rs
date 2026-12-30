@@ -45,7 +45,7 @@ async fn api_service_quota_refresh_targets() -> Result<Option<ApiServiceQuotaRef
     if collection.account_ids.is_empty() {
         return Ok(Some(ApiServiceQuotaRefreshTargets::default()));
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         let accounts: Vec<_> = collection
             .account_ids
             .iter()
@@ -96,7 +96,7 @@ where
     success_count
 }
 
-async fn refresh_api_service_quota_pool(app: &AppHandle) -> Result<Option<(i32, usize)>, String> {
+async fn refresh_api_service_quota_pool() -> Result<Option<(i32, usize)>, String> {
     let Some(targets) = api_service_quota_refresh_targets().await? else {
         return Ok(None);
     };
@@ -111,15 +111,11 @@ async fn refresh_api_service_quota_pool(app: &AppHandle) -> Result<Option<(i32, 
         if targets.codex_ids.is_empty() {
             return 0;
         }
-        match crate::commands::codex::refresh_codex_quotas_batch(
-            app.clone(),
-            targets.codex_ids,
-            Some(true),
-            Some(false),
-        )
-        .await
+        match cockpit_core::core_hooks::core_hooks()
+            .refresh_codex_quotas_batch(targets.codex_ids)
+            .await
         {
-            Ok(count) => count,
+            Ok(count) => count as i32,
             Err(error) => {
                 logger::log_warn(&format!(
                     "[Codex App Injection] Codex 额度刷新失败: {}",
@@ -151,10 +147,10 @@ async fn refresh_api_service_quota_pool(app: &AppHandle) -> Result<Option<(i32, 
     Ok(Some((success_count, total)))
 }
 
-async fn run_quota_refresh_singleflight(app: &AppHandle) -> Result<Option<(i32, usize)>, String> {
+async fn run_quota_refresh_singleflight() -> Result<Option<(i32, usize)>, String> {
     let lock = quota_refresh_lock();
     match lock.try_lock() {
-        Ok(_guard) => refresh_api_service_quota_pool(app).await,
+        Ok(_guard) => refresh_api_service_quota_pool().await,
         Err(_) => {
             let _guard = lock.lock().await;
             let Some(targets) = api_service_quota_refresh_targets().await? else {

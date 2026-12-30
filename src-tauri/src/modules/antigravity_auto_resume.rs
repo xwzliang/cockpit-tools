@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
 
 static RESUMED_TASKS_CACHE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
@@ -1222,7 +1221,7 @@ pub fn detect_current_verification_requirement() -> Result<bool, String> {
     Ok(true)
 }
 
-pub async fn check_and_auto_resume(app: &AppHandle) {
+pub async fn check_and_auto_resume() {
     match detect_current_verification_requirement() {
         Ok(true) => {
             if let Err(error) = crate::modules::account::run_auto_switch_if_needed().await {
@@ -1233,7 +1232,7 @@ pub async fn check_and_auto_resume(app: &AppHandle) {
         Err(error) => logger::log_warn(&format!("[AntigravityAutoResume] Verification detection failed: {error}")),
         Ok(false) => {},
     }
-    if resume_available_interrupted_tasks(app).await {
+    if resume_available_interrupted_tasks().await {
         // Only the periodic scheduler may initiate switching. Keeping this out
         // of the shared restore loop breaks the switch -> spawned restore ->
         // switch future cycle, rather than hiding it with a Send workaround.
@@ -1248,7 +1247,7 @@ pub async fn check_and_auto_resume(app: &AppHandle) {
 
 // Returns true when fresh quota is exhausted. This restore-only future must
 // never initiate account switching: switch completion spawns this same loop.
-async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
+async fn resume_available_interrupted_tasks() -> bool {
     let cfg = config::get_user_config();
     if !cfg.antigravity_auto_resume_interrupted_tasks_enabled {
         return false;
@@ -1312,27 +1311,9 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
                 };
                 let body = format!("已自动恢复执行：{}", display_title);
 
-                #[cfg(target_os = "macos")]
-                {
-                    let bundle_identifier = app.config().identifier.clone();
-                    let mut notification = mac_notification_sys::Notification::new();
-                    notification.title(title).message(&body);
-                    let _ = mac_notification_sys::set_application(&bundle_identifier);
-                    let _ = notification.send();
-                }
+                cockpit_core::host_runtime::notify(title, body);
 
-                #[cfg(not(target_os = "macos"))]
-                {
-                    use tauri_plugin_notification::NotificationExt;
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(title)
-                        .body(&body)
-                        .show();
-                }
-
-                let _ = app.emit("antigravity://task-auto-resumed", &task);
+                cockpit_core::host_runtime::emit("antigravity://task-auto-resumed", &task);
             }
             Err(err) => {
                 if err == "Automatic restore cancelled" {
@@ -1357,10 +1338,10 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) -> bool {
     false
 }
 
-pub async fn resume_checked_tasks_on_account_switch(app: &AppHandle) {
+pub async fn resume_checked_tasks_on_account_switch() {
     // Account-switch callbacks must use the same cancellable grace period and
     // deduplication as periodic restoration, never bypass it with an immediate launch.
-    if resume_available_interrupted_tasks(app).await {
+    if resume_available_interrupted_tasks().await {
         logger::log_info("[AntigravityAutoResume] Quota exhausted after account switch; waiting for the next scheduler pass");
     }
 }

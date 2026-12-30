@@ -200,7 +200,7 @@ pub async fn codex_local_access_update_model_pricings(
     app: AppHandle,
     model_pricings: Vec<CodexLocalAccessModelPricing>,
 ) -> Result<CodexLocalAccessState, String> {
-    codex_local_access::update_local_access_model_pricings(app, model_pricings).await
+    codex_local_access::update_local_access_model_pricings(model_pricings).await
 }
 
 #[tauri::command]
@@ -603,13 +603,11 @@ pub async fn codex_local_access_chat_test(
 
 #[tauri::command]
 pub async fn codex_local_access_chat_test_stream(
-    app: AppHandle,
     session_id: String,
     model_id: String,
     messages: Vec<CodexLocalAccessChatMessage>,
 ) -> Result<(), String> {
-    codex_local_access::stream_chat_local_access_with_dialog(app, session_id, model_id, messages)
-        .await
+    codex_local_access::stream_chat_local_access_with_dialog(session_id, model_id, messages).await
 }
 
 #[cfg(test)]

@@ -330,7 +330,7 @@ async fn cleanup_managed_sidecar_port_processes(
     port: u16,
     config_path: PathBuf,
 ) -> Result<Result<usize, String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         process::kill_managed_sidecar_port_processes(
             port,
             CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME,

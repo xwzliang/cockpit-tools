@@ -59,7 +59,6 @@ use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command as TokioCommand};
@@ -2141,9 +2140,9 @@ fn trigger_sidecar_account_refresh_in_background(collection: CodexLocalAccessCol
     }
 
     let generation = current_gateway_lifecycle_generation();
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let candidate_collection = collection.clone();
-        let candidates = match tauri::async_runtime::spawn_blocking(move || {
+        let candidates = match cockpit_core::runtime::spawn_blocking(move || {
             sidecar_background_refresh_account_ids(&candidate_collection)
         })
         .await

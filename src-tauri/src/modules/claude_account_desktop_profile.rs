@@ -888,7 +888,7 @@ async fn probe_desktop_web_profile_hidden_with_cooldown(
         ));
     }
     let profile_dir = profile_dir.to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || probe_desktop_web_profile(&profile_dir))
+    cockpit_core::runtime::spawn_blocking(move || probe_desktop_web_profile(&profile_dir))
         .await
         .map_err(|error| format!("隐藏 Electron Cookie 刷新任务失败: {}", error))?
 }
@@ -2038,8 +2038,8 @@ fn ensure_desktop_profile_ready_for_backup(target_dir: &Path) -> Result<(), Stri
 }
 
 fn get_desktop_auth_resource_dir() -> Option<PathBuf> {
-    crate::get_app_handle()
-        .and_then(|app| app.path().resource_dir().ok())
+    cockpit_core::host_runtime::host_runtime()
+        .resource_dir()
         .or_else(|| {
             std::env::current_dir()
                 .ok()
@@ -2084,7 +2084,6 @@ struct ElectronRuntimeAsset {
 
 #[derive(Clone)]
 struct ClaudeDesktopLoginProgressContext {
-    app: AppHandle,
     progress_id: String,
 }
 
@@ -2115,9 +2114,7 @@ fn emit_desktop_login_progress(
         downloaded_bytes,
         total_bytes,
     };
-    let _ = context
-        .app
-        .emit(CLAUDE_DESKTOP_LOGIN_PROGRESS_EVENT, payload);
+    cockpit_core::host_runtime::emit(CLAUDE_DESKTOP_LOGIN_PROGRESS_EVENT, &payload);
 }
 
 fn electron_runtime_asset_for_current_platform() -> Result<ElectronRuntimeAsset, String> {

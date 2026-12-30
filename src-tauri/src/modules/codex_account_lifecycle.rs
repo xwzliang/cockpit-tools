@@ -608,7 +608,7 @@ pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
                 "[Codex Account] 已自动关闭引用被删除账号的混合模型路由: instances={}",
                 affected.join(", ")
             ));
-            tauri::async_runtime::spawn(async move {
+            cockpit_core::runtime::spawn(async move {
                 for instance_id in affected {
                     let Ok(profile_dir) =
                         crate::modules::codex_instance::profile_dir_for_instance(&instance_id)

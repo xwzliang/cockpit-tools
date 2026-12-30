@@ -1674,58 +1674,20 @@ fn build_quota_alert_notification_text(payload: &QuotaAlertPayload) -> (String, 
     (title, body)
 }
 
-pub fn emit_quota_alert(app_handle: &tauri::AppHandle, payload: &QuotaAlertPayload) {
-    use tauri::Emitter;
-    let _ = app_handle.emit("quota:alert", payload);
+pub fn emit_quota_alert(payload: &QuotaAlertPayload) {
+    cockpit_core::host_runtime::emit("quota:alert", payload);
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn send_quota_alert_native_notification(payload: &QuotaAlertPayload) {
-    let Some(app_handle) = crate::get_app_handle() else {
-        return;
-    };
-
-    use tauri_plugin_notification::NotificationExt;
-
     let (title, body) = build_quota_alert_notification_text(payload);
-
-    if let Err(e) = app_handle
-        .notification()
-        .builder()
-        .title(&title)
-        .body(body)
-        .show()
-    {
-        modules::logger::log_warn(&format!("[QuotaAlert] 原生通知发送失败: {}", e));
-    }
+    cockpit_core::host_runtime::notify(title, body);
 }
 
 #[cfg(target_os = "macos")]
 pub fn send_quota_alert_native_notification(payload: &QuotaAlertPayload) {
-    let Some(app_handle) = crate::get_app_handle() else {
-        return;
-    };
-    let bundle_identifier = app_handle.config().identifier.to_string();
     let (title, body) = build_quota_alert_notification_text(payload);
-
-    std::thread::spawn(move || {
-        let mut notification = mac_notification_sys::Notification::new();
-        // Fire-and-forget on macOS. Waiting for clicks keeps a dedicated run loop alive
-        // inside mac-notification-sys, which can cause persistent background energy usage.
-        notification
-            .title(title.as_str())
-            .message(body.as_str())
-            .wait_for_click(false)
-            .asynchronous(true);
-
-        if let Err(e) = mac_notification_sys::set_application(&bundle_identifier) {
-            modules::logger::log_warn(&format!("[QuotaAlert] 设置通知应用标识失败: {}", e));
-        }
-
-        if let Err(e) = notification.send() {
-            modules::logger::log_warn(&format!("[QuotaAlert] 原生通知发送失败: {}", e));
-        }
-    });
+    cockpit_core::host_runtime::notify(title, body);
 }
 
 pub fn dispatch_quota_alert(payload: &QuotaAlertPayload) {
@@ -1734,9 +1696,7 @@ pub fn dispatch_quota_alert(payload: &QuotaAlertPayload) {
         payload.platform, payload.current_account_id, payload.threshold, payload.lowest_percentage
     ));
 
-    if let Some(app_handle) = crate::get_app_handle() {
-        emit_quota_alert(app_handle, payload);
-    }
+    emit_quota_alert(payload);
     send_quota_alert_native_notification(payload);
 }
 
@@ -1975,12 +1935,20 @@ async fn run_auto_switch_if_needed_inner(execute: bool) -> Result<Option<Account
 
     // Use the same standalone desktop flow as manual switching (Keychain,
     // restart and SSH projection), rather than the IDE-only injection path.
-    if cfg.antigravity_launch_on_switch && !cfg.antigravity_dual_switch_no_restart_enabled
-        && crate::commands::system::resolve_antigravity_installed_version_info_for_target(Some("antigravity")).is_some() {
-        if let Some(app) = crate::get_app_handle() {
-            let switched = crate::commands::account::switch_account_legacy_antigravity(app.clone(), target.id.clone()).await?;
-            modules::websocket::broadcast_data_changed("auto_switch");
-            return Ok(Some(switched));
+    if cfg.antigravity_launch_on_switch
+        && !cfg.antigravity_dual_switch_no_restart_enabled
+        && cockpit_core::core_hooks::core_hooks()
+            .resolve_antigravity_version(Some("antigravity"))
+            .is_some()
+    {
+        if let Ok(switched_val) = cockpit_core::core_hooks::core_hooks()
+            .switch_account_legacy_antigravity(target.id.clone())
+            .await
+        {
+            if let Ok(switched) = serde_json::from_value::<Account>(switched_val) {
+                modules::websocket::broadcast_data_changed("auto_switch");
+                return Ok(Some(switched));
+            }
         }
     }
     let switched = if cfg.antigravity_dual_switch_no_restart_enabled {
@@ -1997,15 +1965,15 @@ async fn run_auto_switch_if_needed_inner(execute: bool) -> Result<Option<Account
         modules::websocket::broadcast_account_switched(&switched.id, &switched.email);
         switched
     };
-    crate::commands::account::sync_selected_server_after_antigravity_switch_logged(&switched).await;
+    let switched_json = serde_json::to_value(&switched).unwrap_or_default();
+    cockpit_core::core_hooks::core_hooks()
+        .sync_selected_ssh_after_antigravity_switch(switched_json)
+        .await;
     modules::websocket::broadcast_data_changed("auto_switch");
-    if let Some(app) = crate::get_app_handle() {
-        let resume_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch(&resume_app).await;
-        });
-    }
+    cockpit_core::runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        crate::modules::antigravity_auto_resume::resume_checked_tasks_on_account_switch().await;
+    });
     Ok(Some(switched))
 }
 

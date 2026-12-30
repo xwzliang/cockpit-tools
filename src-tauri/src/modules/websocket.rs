@@ -376,11 +376,8 @@ pub fn broadcast_data_changed(source: &str) {
     });
     crate::modules::logger::log_info(&format!("[WS] 广播数据变更: {}", source));
 
-    // 同时发送 Tauri 事件通知前端刷新
-    if let Some(app_handle) = crate::get_app_handle() {
-        use tauri::Emitter;
-        let _ = app_handle.emit("accounts:refresh", source);
-    }
+    // 同时发送事件通知宿主刷新
+    cockpit_core::host_runtime::emit("accounts:refresh", &source);
 }
 
 /// 广播语言变更
@@ -395,10 +392,7 @@ pub fn broadcast_language_changed(language: &str, source: &str) {
         language, source
     ));
 
-    if let Some(app_handle) = crate::get_app_handle() {
-        use tauri::Emitter;
-        let _ = app_handle.emit("settings:language_changed", language);
-    }
+    cockpit_core::host_runtime::emit("settings:language_changed", &language);
 }
 
 /// 广播账号切换完成

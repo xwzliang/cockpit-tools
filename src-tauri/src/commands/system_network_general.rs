@@ -588,10 +588,7 @@ pub fn patch_general_config(
     };
 
     if token_keeper_enabled_changed {
-        modules::provider_token_keeper::notify_config_changed(
-            app.clone(),
-            new_config.token_keeper_enabled,
-        );
+        modules::provider_token_keeper::notify_config_changed(new_config.token_keeper_enabled);
     }
 
     if auto_import_from_local_enabled_changed {
@@ -644,7 +641,7 @@ pub fn patch_general_config(
 pub async fn scan_auto_local_import(
     app: tauri::AppHandle,
 ) -> Result<modules::auto_local_import::AutoLocalImportScanResult, String> {
-    modules::auto_local_import::scan_now(app).await
+    modules::auto_local_import::scan_now().await
 }
 
 // --- Codex SSH sync (#1404 vertical slice) ---

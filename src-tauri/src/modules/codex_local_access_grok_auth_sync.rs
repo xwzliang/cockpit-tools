@@ -67,7 +67,7 @@ pub fn sync_grok_upstream_auth_files_in_background(grok_account_id: String) {
     if !queue.request(&account_id) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         run_grok_auth_sync_worker(
             queue,
             &account_id,

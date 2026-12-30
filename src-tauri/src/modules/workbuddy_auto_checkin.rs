@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use crate::models::workbuddy::WorkbuddyAccount;
@@ -404,7 +403,6 @@ fn mark_schedule_checked(
 }
 
 pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
-    app: &AppHandle,
     force: bool,
 ) -> Result<String, String> {
     if IS_CHECKIN_RUNNING.swap(true, Ordering::SeqCst) {
@@ -436,7 +434,7 @@ pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
                 status: "no_accounts".to_string(),
                 details: Vec::new(),
             })?;
-            let _ = app.emit("workbuddy-auto-checkin-logs-changed", ());
+            cockpit_core::host_runtime::emit("workbuddy-auto-checkin-logs-changed", &());
         }
         return Ok("no_accounts".to_string());
     }
@@ -444,7 +442,7 @@ pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
     let schedule_changed = ensure_account_schedules(&mut config, &accounts);
     if schedule_changed {
         save_config_without_wake(&config)?;
-        let _ = app.emit("workbuddy-auto-checkin-config-changed", ());
+        cockpit_core::host_runtime::emit("workbuddy-auto-checkin-config-changed", &());
     }
 
     let today_str = get_today_date_string();
@@ -690,11 +688,11 @@ pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
     })?;
 
     if did_checkin_any {
-        let _ = crate::modules::tray::update_tray_menu(app);
+        cockpit_core::host_runtime::request_tray_refresh();
     }
 
-    let _ = app.emit("workbuddy-auto-checkin-logs-changed", ());
-    let _ = app.emit("workbuddy-auto-checkin-config-changed", ());
+    cockpit_core::host_runtime::emit("workbuddy-auto-checkin-logs-changed", &());
+    cockpit_core::host_runtime::emit("workbuddy-auto-checkin-config-changed", &());
 
     if retry_needed {
         Ok("retry".to_string())
@@ -707,9 +705,9 @@ fn next_retry_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_RETRY_DELAY)
 }
 
-pub fn start_auto_checkin_scheduler(app: AppHandle) {
+pub fn start_auto_checkin_scheduler() {
     let wake = scheduler_wake();
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         logger::log_info("[WorkbuddyAutoCheckin] 后台自动签到调度服务已启动");
         // Run once as soon as the app starts. This picks up a migrated config
         // immediately and catches schedules missed while the app was closed.
@@ -726,7 +724,7 @@ pub fn start_auto_checkin_scheduler(app: AppHandle) {
                     }
                 }
             }
-            match run_workbuddy_auto_checkin_cycle_if_needed(&app, false).await {
+            match run_workbuddy_auto_checkin_cycle_if_needed(false).await {
                 Ok(result) if result == "retry" => {
                     next_delay = retry_delay;
                     retry_delay = next_retry_delay(retry_delay);

@@ -448,7 +448,6 @@ pub async fn update_local_access_model_rules(
 }
 
 pub async fn update_local_access_model_pricings(
-    app: AppHandle,
     model_pricings: Vec<CodexLocalAccessModelPricing>,
 ) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded().await?;
@@ -487,7 +486,7 @@ pub async fn update_local_access_model_pricings(
     }
 
     if !changed_model_ids.is_empty() {
-        queue_model_pricing_reprice(app, reprice_collection, changed_model_ids).await;
+        queue_model_pricing_reprice(reprice_collection, changed_model_ids).await;
     }
     snapshot_state_without_gateway_reload().await
 }
@@ -771,7 +770,7 @@ pub async fn update_local_access_image_generation_model(
         collection.image_generation_model = normalized_model;
         collection.updated_at = now_ms();
         let collection_to_save = collection.clone();
-        tauri::async_runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
+        cockpit_core::runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
             .await
             .map_err(|error| format!("保存生图模型配置任务失败: {}", error))??;
         {
@@ -823,7 +822,7 @@ pub async fn update_local_access_image_generation_accounts(
         collection.image_generation_account_ids = next_account_ids;
         collection.updated_at = now_ms();
         let collection_to_save = collection.clone();
-        tauri::async_runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
+        cockpit_core::runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
             .await
             .map_err(|error| format!("保存生图转发账号任务失败: {}", error))??;
         {

@@ -14,8 +14,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
-use tauri_plugin_opener::OpenerExt;
 
 use crate::models::codex::CodexAccount;
 use crate::modules::{
@@ -261,7 +259,6 @@ fn unregister_pending_cleanup(session_id: &str) {
 }
 
 fn emit_progress(
-    app: &AppHandle,
     session_id: &str,
     phase: &str,
     progress: u8,
@@ -280,17 +277,11 @@ fn emit_progress(
         // 已截获的官方授权地址；前端订阅较晚时也能从进度事件里补齐。
         "authUrl": session_auth_url(session_id),
     });
-    if let Err(err) = app.emit(PROGRESS_EVENT, payload) {
-        logger::log_warn(&format!(
-            "[Codex临时登录] 进度事件发送失败: session_id={}, phase={}, error={}",
-            session_id, phase, err
-        ));
-    }
+    cockpit_core::host_runtime::emit(PROGRESS_EVENT, &payload);
 }
 
 /// 回传授权地址截获状态：`armed` 已接管、`captured` 已截获地址、`unavailable` 本次不可用。
 fn emit_auth_url_event(
-    app: &AppHandle,
     session_id: &str,
     status: &str,
     url: Option<&str>,
@@ -302,12 +293,7 @@ fn emit_auth_url_event(
         "url": url,
         "error": error,
     });
-    if let Err(err) = app.emit(AUTH_URL_EVENT, payload) {
-        logger::log_warn(&format!(
-            "[Codex临时登录] 授权地址事件发送失败: session_id={}, status={}, error={}",
-            session_id, status, err
-        ));
-    }
+    cockpit_core::host_runtime::emit(AUTH_URL_EVENT, &payload);
 }
 
 /// 开始一次官方登录：创建空白临时 profile 并打开官方客户端。
@@ -315,7 +301,7 @@ fn emit_auth_url_event(
 /// `intercept_auth_url` 为 true 时，会给这台官方客户端注入主进程脚本，
 /// 把官方"打开浏览器"的授权跳转改成直接展示地址（地址仍由官方生成）；
 /// 关闭时完全走官方原生流程（打开浏览器，可用官方自带的「复制登录链接」）。
-pub fn start(app: AppHandle, intercept_auth_url: bool) -> Result<CodexTempLoginSession, String> {
+pub fn start(intercept_auth_url: bool) -> Result<CodexTempLoginSession, String> {
     if has_unfinished_session() {
         return Err("已有一个官方登录正在进行中，请先完成或取消本次登录。".to_string());
     }
@@ -347,14 +333,13 @@ pub fn start(app: AppHandle, intercept_auth_url: bool) -> Result<CodexTempLoginS
     });
 
     // 上次运行如果没能清理干净，这里顺手补一次（与当前会话并行，不阻塞启动）。
-    tauri::async_runtime::spawn_blocking(|| {
+    cockpit_core::runtime::spawn_blocking(|| {
         log_cleanup_report(cleanup_stale_sessions());
     });
 
-    let app_for_task = app.clone();
     let session_id_for_task = session_id.clone();
-    tauri::async_runtime::spawn(async move {
-        run_session(app_for_task, session_id_for_task).await;
+    cockpit_core::runtime::spawn(async move {
+        run_session(session_id_for_task).await;
     });
 
     logger::log_info(&format!(
@@ -389,7 +374,7 @@ pub fn cancel(session_id: &str) -> Result<(), String> {
 ///
 /// 地址本身来自官方客户端（采集文件原样保存），这里只做域名与协议校验，
 /// 不做任何改写；校验是为了避免把任意 URL 交给系统浏览器打开。
-pub fn open_captured_auth_url(app: &AppHandle, url: &str) -> Result<(), String> {
+pub fn open_captured_auth_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let parsed =
         url::Url::parse(trimmed).map_err(|error| format!("授权地址格式无效: {}", error))?;
@@ -402,20 +387,20 @@ pub fn open_captured_auth_url(app: &AppHandle, url: &str) -> Result<(), String> 
     if parsed.scheme() != "https" || !is_official_host {
         return Err("授权地址不是官方域名，已拒绝打开。".to_string());
     }
-    app.opener()
-        .open_url(trimmed, None::<String>)
+    cockpit_core::host_runtime::host_runtime()
+        .open_url(trimmed)
         .map_err(|error| format!("打开授权地址失败: {}", error))
 }
 
-async fn run_session(app: AppHandle, session_id: String) {
-    let outcome = run_session_flow(&app, &session_id).await;
+async fn run_session(session_id: String) {
+    let outcome = run_session_flow(&session_id).await;
 
     let Some(profile_dir) = session_profile_dir(&session_id) else {
         return;
     };
 
     // 无论成功、失败还是取消，都必须关闭官方客户端并销毁临时 profile。
-    emit_progress(&app, &session_id, "closing", 76, None, None);
+    emit_progress(&session_id, "closing", 76, None, None);
     let close_error = close_temp_login_client(&profile_dir).await;
     if let Some(error) = close_error.as_deref() {
         logger::log_warn(&format!(
@@ -424,9 +409,9 @@ async fn run_session(app: AppHandle, session_id: String) {
         ));
     }
 
-    emit_progress(&app, &session_id, "cleaning", 88, None, None);
+    emit_progress(&session_id, "cleaning", 88, None, None);
     let profile_dir_for_cleanup = profile_dir.clone();
-    let cleanup_errors = tauri::async_runtime::spawn_blocking(move || {
+    let cleanup_errors = cockpit_core::runtime::spawn_blocking(move || {
         cleanup_profile_artifacts(&profile_dir_for_cleanup)
     })
     .await
@@ -445,9 +430,7 @@ async fn run_session(app: AppHandle, session_id: String) {
     match outcome {
         SessionOutcome::Imported(account) => {
             let cleanup_warning = close_error.or_else(|| cleanup_errors.first().cloned());
-            emit_progress(
-                &app,
-                &session_id,
+            emit_progress(&session_id,
                 "completed",
                 100,
                 Some(&account),
@@ -458,24 +441,20 @@ async fn run_session(app: AppHandle, session_id: String) {
                 session_id, account.id, account.email
             ));
             // 额度/资料刷新放在后台，不阻塞登录结果回传。
-            let app_for_refresh = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::codex::refresh_imported_codex_accounts(
-                    &app_for_refresh,
-                    vec![account],
-                )
+                        cockpit_core::runtime::spawn(async move {
+                let _ = cockpit_core::core_hooks::core_hooks().refresh_imported_codex_accounts(vec![serde_json::to_value(&account).unwrap_or_default()])
                 .await;
             });
         }
         SessionOutcome::Cancelled => {
-            emit_progress(&app, &session_id, "cancelled", 100, None, None);
+            emit_progress(&session_id, "cancelled", 100, None, None);
             logger::log_info(&format!(
                 "[Codex临时登录] 已取消并清理临时 profile: session_id={}",
                 session_id
             ));
         }
         SessionOutcome::Failed(error) => {
-            emit_progress(&app, &session_id, "failed", 100, None, Some(error.as_str()));
+            emit_progress(&session_id, "failed", 100, None, Some(error.as_str()));
             logger::log_warn(&format!(
                 "[Codex临时登录] 登录失败并已清理临时 profile: session_id={}, error={}",
                 session_id, error
@@ -493,7 +472,7 @@ async fn launch_temp_login_client(
     intercept_auth_url: bool,
 ) -> Result<u32, String> {
     let profile_dir_for_launch = profile_dir.to_path_buf();
-    match tauri::async_runtime::spawn_blocking(move || {
+    match cockpit_core::runtime::spawn_blocking(move || {
         launch_official_client(&profile_dir_for_launch, intercept_auth_url)
     })
     .await
@@ -523,7 +502,7 @@ fn log_temp_login_client_started(
     ));
 }
 
-async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
+async fn run_session_flow(session_id: &str) -> SessionOutcome {
     let Some(profile_dir) = session_profile_dir(session_id) else {
         return SessionOutcome::Failed("官方登录会话不存在".to_string());
     };
@@ -531,7 +510,7 @@ async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
         return SessionOutcome::Failed("官方登录会话不存在".to_string());
     };
 
-    emit_progress(app, session_id, "preparing", 6, None, None);
+    emit_progress(session_id, "preparing", 6, None, None);
     if let Err(error) = prepare_blank_profile_dir(&profile_dir) {
         return SessionOutcome::Failed(error);
     }
@@ -545,13 +524,13 @@ async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
         false => None,
     };
 
-    emit_progress(app, session_id, "launching", 14, None, None);
+    emit_progress(session_id, "launching", 14, None, None);
     let mut client_pid = match launch_temp_login_client(&profile_dir, intercept_auth_url).await {
         Ok(pid) => pid,
         Err(error) => return SessionOutcome::Failed(error),
     };
     log_temp_login_client_started(session_id, client_pid, &profile_dir, intercept_auth_url);
-    emit_progress(app, session_id, "waiting-login", 24, None, None);
+    emit_progress(session_id, "waiting-login", 24, None, None);
 
     let started_at = Instant::now();
     let mut launched_at = Instant::now();
@@ -576,7 +555,7 @@ async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
 
         if let Some(capture_path) = capture_path.as_deref() {
             for record in capture_reader.poll(capture_path) {
-                handle_auth_capture_record(app, session_id, record);
+                handle_auth_capture_record(session_id, record);
             }
             // 注入没有回报时按不可用处理一次，避免「点了继续登录却什么都没发生」的静默失败。
             if !arm_timeout_reported
@@ -584,20 +563,21 @@ async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
                 && launched_at.elapsed() >= AUTH_ARM_TIMEOUT
             {
                 arm_timeout_reported = true;
-                mark_auth_capture_unavailable(app, session_id, "官方客户端主进程注入未生效");
+                mark_auth_capture_unavailable(session_id, "官方客户端主进程注入未生效");
             }
         }
 
         let client_running = process::is_pid_running(client_pid);
         if official_credentials_present(&profile_dir) {
-            emit_progress(app, session_id, "importing", 56, None, None);
+            emit_progress(session_id, "importing", 56, None, None);
             match codex_account::import_from_local_at(&profile_dir) {
                 Ok(account) => {
                     // 与「获取本地账号」一致：命中当前账号时同步运行态授权信息。
-                    crate::commands::codex::reactivate_imported_current_if_needed(
-                        std::slice::from_ref(&account),
-                    )
-                    .await;
+                    cockpit_core::core_hooks::core_hooks()
+                        .reactivate_imported_codex_current(vec![
+                            serde_json::to_value(&account).unwrap_or_default(),
+                        ])
+                        .await;
                     return SessionOutcome::Imported(account);
                 }
                 Err(error) => {
@@ -620,18 +600,16 @@ async fn run_session_flow(app: &AppHandle, session_id: &str) -> SessionOutcome {
             {
                 injection_fallback_used = true;
                 intercepting = false;
-                mark_auth_capture_unavailable(
-                    app,
-                    session_id,
+                mark_auth_capture_unavailable(session_id,
                     "官方客户端在注入后未能启动，已改用官方原生登录流程",
                 );
-                emit_progress(app, session_id, "launching", 14, None, None);
+                emit_progress(session_id, "launching", 14, None, None);
                 match launch_temp_login_client(&profile_dir, false).await {
                     Ok(pid) => {
                         client_pid = pid;
                         launched_at = Instant::now();
                         log_temp_login_client_started(session_id, pid, &profile_dir, false);
-                        emit_progress(app, session_id, "waiting-login", 24, None, None);
+                        emit_progress(session_id, "waiting-login", 24, None, None);
                         continue;
                     }
                     Err(error) => return SessionOutcome::Failed(error),
@@ -797,7 +775,7 @@ impl AuthCaptureReader {
 }
 
 /// 处理一条采集记录：把官方授权地址（或注入失败原因）回传前端。
-fn handle_auth_capture_record(app: &AppHandle, session_id: &str, record: AuthCaptureRecord) {
+fn handle_auth_capture_record(session_id: &str, record: AuthCaptureRecord) {
     match record.kind.as_str() {
         "armed" => {
             if set_session_auth_capture_status(session_id, AuthCaptureStatus::Armed) {
@@ -805,7 +783,7 @@ fn handle_auth_capture_record(app: &AppHandle, session_id: &str, record: AuthCap
                     "[Codex临时登录] 授权地址拦截已生效: session_id={}",
                     session_id
                 ));
-                emit_auth_url_event(app, session_id, "armed", None, None);
+                emit_auth_url_event(session_id, "armed", None, None);
             }
         }
         "url" => {
@@ -824,13 +802,11 @@ fn handle_auth_capture_record(app: &AppHandle, session_id: &str, record: AuthCap
                     "[Codex临时登录] 已截获官方授权地址: session_id={}",
                     session_id
                 ));
-                emit_auth_url_event(app, session_id, "captured", Some(url), None);
+                emit_auth_url_event(session_id, "captured", Some(url), None);
             }
         }
         "error" => {
-            mark_auth_capture_unavailable(
-                app,
-                session_id,
+            mark_auth_capture_unavailable(session_id,
                 record.message.as_deref().unwrap_or("主进程注入失败"),
             );
         }
@@ -839,7 +815,7 @@ fn handle_auth_capture_record(app: &AppHandle, session_id: &str, record: AuthCap
 }
 
 /// 本次无法截获授权地址：只提示一次，官方会照常打开浏览器完成登录。
-fn mark_auth_capture_unavailable(app: &AppHandle, session_id: &str, reason: &str) {
+fn mark_auth_capture_unavailable(session_id: &str, reason: &str) {
     if !set_session_auth_capture_status(session_id, AuthCaptureStatus::Unavailable) {
         return;
     }
@@ -847,7 +823,7 @@ fn mark_auth_capture_unavailable(app: &AppHandle, session_id: &str, reason: &str
         "[Codex临时登录] 本次未能截获官方授权地址，官方客户端会照常打开浏览器: session_id={}, reason={}",
         session_id, reason
     ));
-    emit_auth_url_event(app, session_id, "unavailable", None, Some(reason));
+    emit_auth_url_event(session_id, "unavailable", None, Some(reason));
 }
 
 /// 官方客户端是否已经把登录信息落到这个临时 profile。
@@ -884,7 +860,7 @@ fn auth_file_has_credentials(profile_dir: &Path) -> bool {
 async fn close_temp_login_client(profile_dir: &Path) -> Option<String> {
     let target = profile_dir.to_string_lossy().to_string();
     let profile_dir_for_close = profile_dir.to_path_buf();
-    match tauri::async_runtime::spawn_blocking(move || {
+    match cockpit_core::runtime::spawn_blocking(move || {
         codex_app_injection::stop_for_profile(&profile_dir_for_close);
         process::close_codex_instances(std::slice::from_ref(&target), CLOSE_TIMEOUT_SECS)
     })
@@ -1119,13 +1095,13 @@ pub fn ensure_cleanup_loop_started() {
         return;
     }
     logger::log_info("[Codex临时登录] 残留清理巡检已启动");
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         tokio::time::sleep(CLEANUP_STARTUP_DELAY).await;
         loop {
             if app_lifecycle::is_shutdown_started() {
                 return;
             }
-            match tauri::async_runtime::spawn_blocking(cleanup_stale_sessions).await {
+            match cockpit_core::runtime::spawn_blocking(cleanup_stale_sessions).await {
                 Ok(report) => log_cleanup_report(report),
                 Err(error) => logger::log_warn(&format!(
                     "[Codex临时登录] 残留巡检任务执行失败: {}",

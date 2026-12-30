@@ -385,9 +385,9 @@ fn ensure_collection_account_sanitize_started() {
     if GATEWAY_COLLECTION_ACCOUNT_SANITIZE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let result =
-            tauri::async_runtime::spawn_blocking(run_collection_account_sanitize_once).await;
+            cockpit_core::runtime::spawn_blocking(run_collection_account_sanitize_once).await;
         match result {
             Ok(Ok(true)) => {
                 GATEWAY_COLLECTION_ACCOUNT_SANITIZE_COMPLETED.store(true, Ordering::SeqCst);
@@ -431,12 +431,12 @@ fn ensure_stats_maintenance_started() {
     if GATEWAY_STATS_MAINTENANCE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let baseline_revision = {
             let runtime = gateway_runtime().lock().await;
             runtime.stats_revision
         };
-        let result = tauri::async_runtime::spawn_blocking(load_stats_from_disk).await;
+        let result = cockpit_core::runtime::spawn_blocking(load_stats_from_disk).await;
         match result {
             Ok(Ok(mut maintained)) => {
                 let mut runtime = gateway_runtime().lock().await;
@@ -1774,7 +1774,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
     // Load only the compact collection/stat snapshot before publishing runtime. SQLite migration
     // and month-event rebuilding start independently after the base state becomes available.
     let load_guard = GatewayRuntimeLoadGuard;
-    tauri::async_runtime::spawn_blocking(move || {
+    cockpit_core::runtime::spawn_blocking(move || {
         let _load_guard = load_guard;
         let loaded_collection = load_collection_from_disk()?;
         refresh_api_service_experimental_model_ids();
@@ -1894,15 +1894,13 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
 
         ensure_stats_maintenance_started();
         if pricing_book_resealed {
-            if let (Some(collection), Some(app)) =
-                (next_collection, crate::get_app_handle().cloned())
-            {
-                tauri::async_runtime::spawn(async move {
+            if let Some(collection) = next_collection {
+                cockpit_core::runtime::spawn(async move {
                     let model_ids = effective_price_book_model_ids(Some(&collection));
                     logger::log_codex_api_info(
                         "Codex API 服务默认价格表已升级，历史估算已转入后台重算",
                     );
-                    queue_model_pricing_reprice(app, collection, model_ids).await;
+                    queue_model_pricing_reprice(collection, model_ids).await;
                 });
             } else {
                 logger::log_codex_api_warn(
@@ -2005,7 +2003,7 @@ fn reload_gateway_in_background<F>(reason: &'static str, reload: F)
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         match reload.await {
             Ok(()) => {
                 let mut runtime = gateway_runtime().lock().await;
@@ -2103,14 +2101,14 @@ async fn refresh_bound_oauth_quota_if_due(reason: &'static str, min_interval: Du
 }
 
 fn trigger_bound_oauth_quota_refresh_in_background(reason: &'static str, min_interval: Duration) {
-    tauri::async_runtime::spawn(refresh_bound_oauth_quota_if_due(reason, min_interval));
+    cockpit_core::runtime::spawn(refresh_bound_oauth_quota_if_due(reason, min_interval));
 }
 
 fn ensure_bound_oauth_quota_monitor_started() {
     if BOUND_OAUTH_QUOTA_MONITOR_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         let mut interval = tokio::time::interval(BOUND_OAUTH_QUOTA_RESERVE_MONITOR_TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -2249,7 +2247,7 @@ async fn persist_recovered_local_access_port(new_port: u16) -> Result<u16, Strin
     collection.port = new_port;
     collection.updated_at = now_ms();
     let collection_to_save = collection.clone();
-    tauri::async_runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
+    cockpit_core::runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
         .await
         .map_err(|error| format!("保存端口恢复配置任务失败: {}", error))??;
 

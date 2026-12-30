@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use crate::models::codebuddy::CodebuddyOAuthCompletePayload;
@@ -48,20 +47,20 @@ struct PlatformWatcher {
     import_account: fn() -> ImportFuture,
 }
 
-pub fn ensure_started(app_handle: AppHandle) {
+pub fn ensure_started() {
     if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
 
     logger::log_info("[AutoLocalImport] 本机账号自动导入监听已启动");
-    tauri::async_runtime::spawn(async move {
+    cockpit_core::runtime::spawn(async move {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(STARTUP_DELAY_SECONDS)) => {}
             _ = CONFIG_CHANGED.notified() => {}
         }
 
         loop {
-            run_watch_cycle(&app_handle).await;
+            run_watch_cycle().await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECONDS)) => {}
                 _ = CONFIG_CHANGED.notified() => {}
@@ -89,8 +88,8 @@ pub struct AutoLocalImportScanResult {
 
 /// 开启时立即扫描：导入当前本机已登录身份，并写入基线。
 /// 不强制校验开关，便于前端在 patch 落盘前触发首扫。
-pub async fn scan_now(app_handle: AppHandle) -> Result<AutoLocalImportScanResult, String> {
-    Ok(run_watch_cycle_with_mode(&app_handle, WatchMode::FullScanImport).await)
+pub async fn scan_now() -> Result<AutoLocalImportScanResult, String> {
+    Ok(run_watch_cycle_with_mode(WatchMode::FullScanImport).await)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,11 +640,11 @@ fn platform_watchers() -> Vec<PlatformWatcher> {
     ]
 }
 
-async fn run_watch_cycle(app_handle: &AppHandle) {
+async fn run_watch_cycle() {
     if !config::get_user_config().auto_import_from_local_enabled {
         return;
     }
-    let _ = run_watch_cycle_with_mode(app_handle, WatchMode::PollOnChange).await;
+    let _ = run_watch_cycle_with_mode(WatchMode::PollOnChange).await;
 }
 
 struct PeekDecision {
@@ -700,7 +699,6 @@ fn collect_peek_decisions(mode: WatchMode) -> (u32, Vec<PeekDecision>) {
 }
 
 async fn run_watch_cycle_with_mode(
-    app_handle: &AppHandle,
     mode: WatchMode,
 ) -> AutoLocalImportScanResult {
     let _cycle_guard = match mode {
@@ -714,7 +712,7 @@ async fn run_watch_cycle_with_mode(
         logger::log_warn("[AutoLocalImport] 上一次本机身份扫描仍在运行，跳过重复扫描");
         return AutoLocalImportScanResult::default();
     }
-    let task = tauri::async_runtime::spawn_blocking(move || {
+    let task = cockpit_core::runtime::spawn_blocking(move || {
         let _in_flight_guard = IdentityScanInFlightGuard;
         collect_peek_decisions(mode)
     });
@@ -752,15 +750,15 @@ async fn run_watch_cycle_with_mode(
                     decision.platform,
                     identity_log_tag(&decision.identity)
                 ));
-                let _ = app_handle.emit(
+                cockpit_core::host_runtime::emit(
                     "auto_local_import:completed",
-                    serde_json::json!({
+                    &serde_json::json!({
                         "platform": decision.platform,
                     }),
                 );
-                let _ = app_handle.emit(
+                cockpit_core::host_runtime::emit(
                     "accounts:changed",
-                    serde_json::json!({
+                    &serde_json::json!({
                         "platformId": decision.platform,
                         "reason": "auto_import_from_local",
                     }),
@@ -783,7 +781,7 @@ async fn run_watch_cycle_with_mode(
 
     if imported_any {
         crate::modules::websocket::broadcast_data_changed("auto_import_from_local");
-        let _ = crate::modules::tray::update_tray_menu(app_handle);
+        cockpit_core::host_runtime::request_tray_refresh();
     }
 
     AutoLocalImportScanResult {

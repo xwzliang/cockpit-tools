@@ -10,7 +10,6 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
 const TASKS_FILE: &str = "codex_wakeup_tasks.json";
 const HISTORY_FILE: &str = "codex_wakeup_history.json";
@@ -2587,7 +2586,6 @@ fn create_failure_record(
 }
 
 fn emit_progress(
-    app: Option<&AppHandle>,
     run_id: &str,
     context: &TaskRunContext,
     total: usize,
@@ -2599,9 +2597,6 @@ fn emit_progress(
     current_account_id: Option<&str>,
     item: Option<CodexWakeupHistoryItem>,
 ) {
-    let Some(app) = app else {
-        return;
-    };
 
     let payload = CodexWakeupProgressPayload {
         run_id: run_id.to_string(),
@@ -2617,7 +2612,7 @@ fn emit_progress(
         current_account_id: current_account_id.map(|value| value.to_string()),
         item,
     };
-    let _ = app.emit(PROGRESS_EVENT, payload);
+    cockpit_core::host_runtime::emit(PROGRESS_EVENT, &payload);
 }
 
 fn create_cli_missing_record(
@@ -3003,7 +2998,6 @@ async fn run_cli_single_account(
 }
 
 pub async fn run_batch(
-    app: Option<&AppHandle>,
     account_ids: Vec<String>,
     prompt: Option<String>,
     execution_config: CodexWakeupExecutionConfig,
@@ -3032,8 +3026,7 @@ pub async fn run_batch(
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = resolve_cancel_flag(cancel_scope_id)?;
     emit_progress(
-        app,
-        &run_id,
+&run_id,
         &context,
         total,
         0,
@@ -3060,8 +3053,7 @@ pub async fn run_batch(
             );
             failure_count += 1;
             emit_progress(
-                app,
-                &run_id,
+&run_id,
                 &context,
                 total,
                 index + 1,
@@ -3077,8 +3069,7 @@ pub async fn run_batch(
         }
 
         emit_progress(
-            app,
-            &run_id,
+&run_id,
             &context,
             total,
             index,
@@ -3104,8 +3095,7 @@ pub async fn run_batch(
             failure_count += 1;
         }
         emit_progress(
-            app,
-            &run_id,
+&run_id,
             &context,
             total,
             index + 1,
@@ -3121,8 +3111,7 @@ pub async fn run_batch(
 
     add_history_items(records.clone())?;
     emit_progress(
-        app,
-        &run_id,
+&run_id,
         &context,
         records.len(),
         records.len(),

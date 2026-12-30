@@ -11,7 +11,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "macos")]
 #[path = "codex_auto_resume_desktop.rs"]
@@ -1663,7 +1662,7 @@ struct EarlierResetCandidate {
 
 /// 当所有账号用尽 5 小时配额且任务处于受限中断中时，
 /// 若其它账号的 5 小时重置时间早于当前账号且已到达，自动切换至该优先重置的账号以恢复任务。
-pub async fn check_and_auto_switch_for_earlier_reset(app: &AppHandle) -> Result<bool, String> {
+pub async fn check_and_auto_switch_for_earlier_reset() -> Result<bool, String> {
     let cfg = config::get_user_config();
     if !cfg.codex_auto_resume_interrupted_tasks_enabled {
         return Ok(false);
@@ -1862,14 +1861,9 @@ pub async fn check_and_auto_switch_for_earlier_reset(app: &AppHandle) -> Result<
             current_account.email, cand.account.email, cand.hourly_reset_time
         ));
 
-        let switch_res = Box::pin(crate::commands::codex::switch_codex_account(
-            app.clone(),
-            cand.account.id.clone(),
-            None,
-            None,
-            None,
-        ))
-        .await;
+        let switch_res = cockpit_core::core_hooks::core_hooks()
+            .switch_codex_account(cand.account.id.clone(), Some("earlier_reset".to_string()))
+            .await;
 
         match switch_res {
             Ok(switched) => {
@@ -1878,44 +1872,37 @@ pub async fn check_and_auto_switch_for_earlier_reset(app: &AppHandle) -> Result<
                     *last_ts_mutex.lock().unwrap_or_else(|e| e.into_inner()) = Utc::now().timestamp();
                 }
 
+                let switched_id = switched
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let switched_email = switched
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
                 logger::log_info(&format!(
                     "[CodexAutoResume] 优先重置切号成功: from={}, to={}",
-                    current_account.email, switched.email
+                    current_account.email, switched_email
                 ));
 
                 let title = "Codex 账号已自动切换";
                 let body = format!(
                     "原账号仍需等待配额重置，已自动切换至优先重置的账号【{}】以恢复中断任务",
-                    switched.email
+                    switched_email
                 );
 
-                #[cfg(target_os = "macos")]
-                {
-                    let bundle_identifier = app.config().identifier.clone();
-                    let mut notification = mac_notification_sys::Notification::new();
-                    notification.title(title).message(&body);
-                    let _ = mac_notification_sys::set_application(&bundle_identifier);
-                    let _ = notification.send();
-                }
+                cockpit_core::host_runtime::notify(title, body);
 
-                #[cfg(not(target_os = "macos"))]
-                {
-                    use tauri_plugin_notification::NotificationExt;
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(title)
-                        .body(&body)
-                        .show();
-                }
-
-                let _ = app.emit(
+                cockpit_core::host_runtime::emit(
                     "codex://account-switched-for-earlier-reset",
-                    serde_json::json!({
+                    &serde_json::json!({
                         "fromAccountId": current_account.id,
                         "fromAccountEmail": current_account.email,
-                        "toAccountId": switched.id,
-                        "toAccountEmail": switched.email,
+                        "toAccountId": switched_id,
+                        "toAccountEmail": switched_email,
                     }),
                 );
 
@@ -1933,7 +1920,7 @@ pub async fn check_and_auto_switch_for_earlier_reset(app: &AppHandle) -> Result<
     Ok(false)
 }
 
-pub async fn check_and_auto_resume(app: &AppHandle) {
+pub async fn check_and_auto_resume() {
     let cfg = config::get_user_config();
     if !cfg.codex_auto_resume_interrupted_tasks_enabled {
         return;
@@ -1941,7 +1928,7 @@ pub async fn check_and_auto_resume(app: &AppHandle) {
 
     let (_resets_at, _window, current_can_resume) = get_current_codex_quota_resets_at();
     if !current_can_resume {
-        match check_and_auto_switch_for_earlier_reset(app).await {
+        match check_and_auto_switch_for_earlier_reset().await {
             Ok(true) => {
                 logger::log_info("[CodexAutoResume] 已自动切号至优先重置的账号，立即恢复中断任务");
             }
@@ -1957,7 +1944,7 @@ pub async fn check_and_auto_resume(app: &AppHandle) {
     if !get_current_codex_quota_resets_at().2 {
         return;
     }
-    resume_available_interrupted_tasks(app).await;
+    resume_available_interrupted_tasks().await;
 }
 
 #[derive(Debug, PartialEq)]
@@ -2085,7 +2072,7 @@ async fn recovery_progress(retry: &RecoveryRetry) -> RecoveryProgress {
     }
 }
 
-async fn resume_available_interrupted_tasks(app: &AppHandle) {
+async fn resume_available_interrupted_tasks() {
     // Serialize the scheduler and delayed switch callback across detection and launch.
     if RECOVERY_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
@@ -2219,28 +2206,9 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) {
                 };
                 let body = format!("已自动恢复执行：{}", display_title);
 
-                #[cfg(target_os = "macos")]
-                {
-                    let bundle_identifier =
-                        app.config().identifier.clone();
-                    let mut notification = mac_notification_sys::Notification::new();
-                    notification.title(title).message(&body);
-                    let _ = mac_notification_sys::set_application(&bundle_identifier);
-                    let _ = notification.send();
-                }
+                cockpit_core::host_runtime::notify(title, body);
 
-                #[cfg(not(target_os = "macos"))]
-                {
-                    use tauri_plugin_notification::NotificationExt;
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(title)
-                        .body(&body)
-                        .show();
-                }
-
-                let _ = app.emit("codex://task-auto-resumed", &task);
+                cockpit_core::host_runtime::emit("codex://task-auto-resumed", &task);
             }
             Err(err) => {
                 logger::log_warn(&format!(
@@ -2253,7 +2221,7 @@ async fn resume_available_interrupted_tasks(app: &AppHandle) {
     }
 }
 
-pub async fn resume_checked_tasks_on_account_switch(app: &AppHandle) {
+pub async fn resume_checked_tasks_on_account_switch() {
     let cfg = config::get_user_config();
     if !cfg.codex_auto_resume_interrupted_tasks_enabled {
         logger::log_info("[CodexAutoResume] 切号后检查：自动恢复功能未开启，跳过");
@@ -2269,7 +2237,7 @@ pub async fn resume_checked_tasks_on_account_switch(app: &AppHandle) {
     logger::log_info("[CodexAutoResume] 切号后检测到配额可用，开始检查并立即恢复勾选的中断任务...");
     // Share the scheduler's serialized recovery loop and retry policy. The delayed switch
     // callback can overlap the scheduler that initiated the account switch.
-    resume_available_interrupted_tasks(app).await;
+    resume_available_interrupted_tasks().await;
 }
 
 static CONSUMED_EXPIRING_CREDITS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -2278,7 +2246,7 @@ fn consumed_expiring_credits() -> &'static Mutex<HashSet<String>> {
     CONSUMED_EXPIRING_CREDITS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-pub async fn check_and_auto_apply_expiring_resets(app: &AppHandle) {
+pub async fn check_and_auto_apply_expiring_resets() {
     let cfg = config::get_user_config();
     if !cfg.codex_auto_apply_reset_before_expiration_enabled {
         return;
@@ -2358,9 +2326,8 @@ pub async fn check_and_auto_apply_expiring_resets(app: &AppHandle) {
 
         let account_id = account.id.clone();
         let account_email = account.email.clone();
-        let app_handle = app.clone();
-
-        tauri::async_runtime::spawn(async move {
+        
+        cockpit_core::runtime::spawn(async move {
             let res = crate::modules::codex_quota::consume_reset_credit(&account_id).await;
             match res {
                 Ok(_) => {
@@ -2375,29 +2342,11 @@ pub async fn check_and_auto_apply_expiring_resets(app: &AppHandle) {
                         account_email
                     );
 
-                    #[cfg(target_os = "macos")]
-                    {
-                        let bundle_identifier = app_handle.config().identifier.clone();
-                        let mut notification = mac_notification_sys::Notification::new();
-                        notification.title(title).message(&body);
-                        let _ = mac_notification_sys::set_application(&bundle_identifier);
-                        let _ = notification.send();
-                    }
+                    cockpit_core::host_runtime::notify(title, body);
 
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        use tauri_plugin_notification::NotificationExt;
-                        let _ = app_handle
-                            .notification()
-                            .builder()
-                            .title(title)
-                            .body(&body)
-                            .show();
-                    }
-
-                    let _ = app_handle.emit(
+                    cockpit_core::host_runtime::emit(
                         "codex://reset-credit-auto-consumed",
-                        serde_json::json!({
+                        &serde_json::json!({
                             "accountId": account_id,
                             "accountEmail": account_email,
                             "reason": "expiring",
@@ -2406,7 +2355,7 @@ pub async fn check_and_auto_apply_expiring_resets(app: &AppHandle) {
                     );
 
                     let _ = crate::modules::codex_quota::refresh_account_quota(&account_id).await;
-                    let _ = crate::modules::tray::update_tray_menu(&app_handle);
+                    cockpit_core::host_runtime::request_tray_refresh();
                 }
                 Err(err) => {
                     logger::log_warn(&format!(

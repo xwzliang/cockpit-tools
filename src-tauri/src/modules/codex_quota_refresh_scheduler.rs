@@ -189,7 +189,7 @@ where
     }
 
     if leader {
-        tauri::async_runtime::spawn(run_refresh(account_id, generation, operation));
+        cockpit_core::runtime::spawn(run_refresh(account_id, generation, operation));
     }
 
     receiver

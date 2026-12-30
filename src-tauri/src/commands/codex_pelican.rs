@@ -7,7 +7,7 @@ pub async fn codex_pelican_start(
     app: tauri::AppHandle,
     request: StartRequest,
 ) -> Result<Batch, String> {
-    codex_pelican::start(app, request)
+    codex_pelican::start(request)
 }
 
 #[tauri::command]
@@ -16,7 +16,7 @@ pub async fn codex_pelican_retry(
     batch_id: String,
     item_id: String,
 ) -> Result<Batch, String> {
-    codex_pelican::retry(app, batch_id, item_id).await
+    codex_pelican::retry(batch_id, item_id).await
 }
 
 #[tauri::command]

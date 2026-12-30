@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Runtime};
 use url::Url;
 
-use crate::modules::{floating_card_window, logger};
+use crate::modules::logger;
 
 pub const EXTERNAL_PROVIDER_IMPORT_EVENT: &str = "external:provider-import";
 
@@ -283,14 +282,8 @@ pub fn take_pending_external_import() -> Option<ExternalProviderImportPayload> {
     payload
 }
 
-fn emit_external_import_payload<R: Runtime>(
-    app: &AppHandle<R>,
-    payload: &ExternalProviderImportPayload,
-) {
-    if let Err(err) = app.emit(EXTERNAL_PROVIDER_IMPORT_EVENT, payload.clone()) {
-        logger::log_warn(&format!("[ExternalImport] 发送外部导入事件失败: {}", err));
-        return;
-    }
+fn emit_external_import_payload(payload: &ExternalProviderImportPayload) {
+    cockpit_core::host_runtime::emit(EXTERNAL_PROVIDER_IMPORT_EVENT, payload);
     logger::log_info(&format!(
         "[ExternalImport] 已发送外部导入事件: provider={}, page={}, auto_import={}, token_len={}",
         payload.provider_id,
@@ -312,11 +305,7 @@ fn should_skip_argv0(source: &str) -> bool {
     matches!(source, "single-instance" | "startup")
 }
 
-pub fn handle_external_import_args<R: Runtime>(
-    app: &AppHandle<R>,
-    args: &[String],
-    source: &str,
-) -> bool {
+pub fn handle_external_import_args(args: &[String], source: &str) -> bool {
     logger::log_info(&format!(
         "[ExternalImport] 开始处理外部导入参数: source={}, arg_count={}",
         source,
@@ -360,10 +349,9 @@ pub fn handle_external_import_args<R: Runtime>(
 
         set_pending(payload.clone());
 
-        if let Err(err) = floating_card_window::show_main_window_and_navigate(app, &payload.page) {
-            logger::log_warn(&format!("[ExternalImport] 唤醒主窗口并导航失败: {}", err));
-        }
-        emit_external_import_payload(app, &payload);
+        cockpit_core::host_runtime::host_runtime()
+            .show_main_window_and_navigate(Some(&payload.page));
+        emit_external_import_payload(&payload);
 
         logger::log_info(&format!(
             "[ExternalImport] 已接收外部导入请求: provider={}, page={}, auto_import={}, source={}, candidate={}",

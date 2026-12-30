@@ -583,12 +583,11 @@ pub fn sync_cli_account_from_config_dir_if_same(
 }
 
 pub fn start_desktop_login(
-    app: Option<AppHandle>,
     progress_id: Option<String>,
 ) -> Result<ClaudeDesktopLoginStartResponse, String> {
-    let progress = app
-        .zip(progress_id.and_then(|value| normalize_non_empty(Some(&value))))
-        .map(|(app, progress_id)| ClaudeDesktopLoginProgressContext { app, progress_id });
+    let progress = progress_id
+        .and_then(|value| normalize_non_empty(Some(&value)))
+        .map(|progress_id| ClaudeDesktopLoginProgressContext { progress_id });
     emit_desktop_login_progress(progress.as_ref(), "start", Some(0.0), None, None);
     let _ = cancel_desktop_login(None);
     let login_id = generate_random_url_token(18);

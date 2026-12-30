@@ -1882,10 +1882,7 @@ pub async fn sync_antigravity_account_to_server_by_id(
         return Err("Account is excluded from this remote machine".to_string());
     }
     let result = sync_antigravity_account_to_server(server, &account).await;
-    if let Some(app) = crate::get_app_handle() {
-        use tauri::Emitter;
-        let _ = app.emit("antigravity:ssh-sync-result", &result);
-    }
+    cockpit_core::host_runtime::emit("antigravity:ssh-sync-result", &result);
     Ok(result)
 }
 
@@ -2038,10 +2035,7 @@ pub async fn run_remote_antigravity_auto_switch() -> Result<(), String> {
             continue;
         }
         let result = sync_antigravity_account_to_server(server.clone(), target).await;
-        if let Some(app) = crate::get_app_handle() {
-            use tauri::Emitter;
-            let _ = app.emit("antigravity:ssh-sync-result", &result);
-        }
+        cockpit_core::host_runtime::emit("antigravity:ssh-sync-result", &result);
         if !result.verified {
             logger::log_warn(&format!("[Antigravity SSH] Remote auto switch failed: {}",
                 result.error.unwrap_or_default()));

@@ -1,6 +1,6 @@
 use crate::modules::oauth;
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::Url;
+use url::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -260,8 +260,7 @@ async fn process_callback_request(
     Some(Ok(code))
 }
 
-async fn ensure_oauth_flow_prepared(app_handle: &tauri::AppHandle) -> Result<String, String> {
-    use tauri::Emitter;
+async fn ensure_oauth_flow_prepared() -> Result<String, String> {
 
     if let Ok(state) = get_oauth_flow_state().lock() {
         if let Some(s) = state.as_ref() {
@@ -286,8 +285,7 @@ async fn ensure_oauth_flow_prepared(app_handle: &tauri::AppHandle) -> Result<Str
     let (code_tx, code_rx) = oneshot::channel::<Result<String, String>>();
 
     let code_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(code_tx)));
-    let app_handle_clone = app_handle.clone();
-
+    
     let tx = code_tx.clone();
     let mut rx = cancel_rx;
     let expected_state = state_token.clone();
@@ -309,7 +307,7 @@ async fn ensure_oauth_flow_prepared(app_handle: &tauri::AppHandle) -> Result<Str
             let result = process_callback_request(&mut stream, port, &expected_state).await;
             if let Some(result) = result {
                 if let Some(sender) = tx.lock().await.take() {
-                    let _ = app_handle_clone.emit("oauth-callback-received", ());
+                    cockpit_core::host_runtime::emit("oauth-callback-received", &());
                     let _ = sender.send(result);
                 }
                 break;
@@ -328,14 +326,14 @@ async fn ensure_oauth_flow_prepared(app_handle: &tauri::AppHandle) -> Result<Str
         });
     }
 
-    let _ = app_handle.emit("oauth-url-generated", &auth_url);
+    cockpit_core::host_runtime::emit("oauth-url-generated", &auth_url);
 
     Ok(auth_url)
 }
 
 /// 预生成 OAuth URL
-pub async fn prepare_oauth_url(app_handle: tauri::AppHandle) -> Result<String, String> {
-    ensure_oauth_flow_prepared(&app_handle).await
+pub async fn prepare_oauth_url() -> Result<String, String> {
+    ensure_oauth_flow_prepared().await
 }
 
 /// 取消当前的 OAuth 流程
@@ -348,10 +346,8 @@ pub fn cancel_oauth_flow() {
 }
 
 pub async fn submit_oauth_callback_url(
-    app_handle: tauri::AppHandle,
     callback_url: &str,
 ) -> Result<(), String> {
-    use tauri::Emitter;
 
     let (redirect_uri, expected_state, code_tx) = {
         let lock = get_oauth_flow_state()
@@ -381,20 +377,17 @@ pub async fn submit_oauth_callback_url(
     sender
         .send(Ok(code))
         .map_err(|_| "OAuth 回调发送失败，请重新发起授权".to_string())?;
-    let _ = app_handle.emit("oauth-callback-received", ());
+    cockpit_core::host_runtime::emit("oauth-callback-received", &());
     Ok(())
 }
 
 /// 启动 OAuth 流程并等待回调
 pub async fn start_oauth_flow(
-    app_handle: tauri::AppHandle,
 ) -> Result<oauth::TokenResponse, String> {
-    let auth_url = ensure_oauth_flow_prepared(&app_handle).await?;
+    let auth_url = ensure_oauth_flow_prepared().await?;
 
-    use tauri_plugin_opener::OpenerExt;
-    app_handle
-        .opener()
-        .open_url(&auth_url, None::<String>)
+    cockpit_core::host_runtime::host_runtime()
+        .open_url(&auth_url)
         .map_err(|e| {
             cancel_oauth_flow();
             format!("无法打开浏览器: {}", e)
@@ -439,9 +432,8 @@ pub async fn start_oauth_flow(
 /// 完成 OAuth 流程（不打开浏览器）
 
 pub async fn complete_oauth_flow(
-    app_handle: tauri::AppHandle,
 ) -> Result<oauth::TokenResponse, String> {
-    let _ = ensure_oauth_flow_prepared(&app_handle).await?;
+    let _ = ensure_oauth_flow_prepared().await?;
 
     let (code_rx, redirect_uri) = {
         let mut lock = get_oauth_flow_state()

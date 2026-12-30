@@ -2466,7 +2466,8 @@ fn apply_refreshed_token(account: &mut GrokAccount, token: grok_oauth::GrokToken
 }
 
 async fn query_quota(account: &mut GrokAccount) -> Result<(), String> {
-    let client_version = crate::commands::grok::detect_grok_client_version()
+    let client_version = cockpit_core::core_hooks::core_hooks()
+        .detect_grok_client_version()
         .await
         .unwrap_or_else(|| FALLBACK_GROK_CLIENT_VERSION.to_string());
     let client = reqwest::Client::builder()

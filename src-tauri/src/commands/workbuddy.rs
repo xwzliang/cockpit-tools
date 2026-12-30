@@ -481,7 +481,6 @@ pub async fn run_workbuddy_auto_checkin_now(
     force: Option<bool>,
 ) -> Result<String, String> {
     crate::modules::workbuddy_auto_checkin::run_workbuddy_auto_checkin_cycle_if_needed(
-        &app,
         force.unwrap_or(false),
     )
     .await

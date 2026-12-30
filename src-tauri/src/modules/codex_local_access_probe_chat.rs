@@ -80,7 +80,7 @@ fn local_access_test_failure(
     }
 }
 
-fn emit_chat_test_stream_event(app: &AppHandle, session_id: &str, payload: Value) {
+fn emit_chat_test_stream_event(session_id: &str, payload: Value) {
     let mut event = Map::new();
     event.insert(
         "sessionId".to_string(),
@@ -91,9 +91,9 @@ fn emit_chat_test_stream_event(app: &AppHandle, session_id: &str, payload: Value
             event.insert(key, value);
         }
     }
-    let _ = app.emit(
+    cockpit_core::host_runtime::emit(
         CODEX_LOCAL_ACCESS_CHAT_TEST_STREAM_EVENT,
-        Value::Object(event),
+        &Value::Object(event),
     );
 }
 
@@ -115,7 +115,6 @@ async fn run_local_access_test_dialog(
 }
 
 async fn run_local_access_chat_stream_dialog(
-    app: &AppHandle,
     session_id: &str,
     base_url: &str,
     api_key: &str,
@@ -222,10 +221,9 @@ async fn run_local_access_chat_stream_dialog(
         while let Some(index) = buffer.find("\n\n") {
             let frame = buffer[..index].to_string();
             buffer = buffer[index + 2..].to_string();
-            if handle_local_access_chat_stream_frame(app, session_id, &frame) {
+            if handle_local_access_chat_stream_frame(session_id, &frame) {
                 emit_chat_test_stream_event(
-                    app,
-                    session_id,
+session_id,
                     json!({
                         "type": "done",
                         "modelId": model_id,
@@ -237,11 +235,10 @@ async fn run_local_access_chat_stream_dialog(
         }
     }
 
-    if !buffer.trim().is_empty() && handle_local_access_chat_stream_frame(app, session_id, &buffer)
+    if !buffer.trim().is_empty() && handle_local_access_chat_stream_frame(session_id, &buffer)
     {
         emit_chat_test_stream_event(
-            app,
-            session_id,
+session_id,
             json!({
                 "type": "done",
                 "modelId": model_id,
@@ -252,8 +249,7 @@ async fn run_local_access_chat_stream_dialog(
     }
 
     emit_chat_test_stream_event(
-        app,
-        session_id,
+session_id,
         json!({
             "type": "done",
             "modelId": model_id,
@@ -263,7 +259,7 @@ async fn run_local_access_chat_stream_dialog(
     Ok(())
 }
 
-fn handle_local_access_chat_stream_frame(app: &AppHandle, session_id: &str, frame: &str) -> bool {
+fn handle_local_access_chat_stream_frame(session_id: &str, frame: &str) -> bool {
     let data = frame
         .lines()
         .filter_map(|line| line.strip_prefix("data:"))
@@ -290,8 +286,7 @@ fn handle_local_access_chat_stream_frame(app: &AppHandle, session_id: &str, fram
             .filter(|value| !value.is_empty())
         {
             emit_chat_test_stream_event(
-                app,
-                session_id,
+session_id,
                 json!({
                     "type": "delta",
                     "content": content,
@@ -304,8 +299,7 @@ fn handle_local_access_chat_stream_frame(app: &AppHandle, session_id: &str, fram
             .filter(|value| !value.is_empty())
         {
             emit_chat_test_stream_event(
-                app,
-                session_id,
+session_id,
                 json!({
                     "type": "delta",
                     "reasoning": reasoning,
@@ -782,7 +776,6 @@ pub async fn chat_local_access_with_dialog(
 }
 
 pub async fn stream_chat_local_access_with_dialog(
-    app: AppHandle,
     session_id: String,
     model_id: String,
     messages: Vec<CodexLocalAccessChatMessage>,
@@ -822,8 +815,7 @@ pub async fn stream_chat_local_access_with_dialog(
 
     let emit_failure = |failure: CodexLocalAccessTestFailure| {
         emit_chat_test_stream_event(
-            &app,
-            &session_id,
+&session_id,
             json!({
                 "type": "error",
                 "failure": failure,
@@ -884,8 +876,7 @@ pub async fn stream_chat_local_access_with_dialog(
     }
 
     match run_local_access_chat_stream_dialog(
-        &app,
-        &session_id,
+&session_id,
         &base_url,
         &collection.api_key,
         &model_id,

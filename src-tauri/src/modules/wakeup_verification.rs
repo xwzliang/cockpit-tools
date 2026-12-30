@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter};
 
 const WAKEUP_VERIFICATION_STATE_FILE: &str = "wakeup_verification_state.json";
 const WAKEUP_ERROR_JSON_PREFIX: &str = "AG_WAKEUP_ERROR_JSON:";
@@ -368,7 +367,6 @@ fn classify_failure(
 }
 
 pub async fn run_batch(
-    app: &AppHandle,
     account_ids: Vec<String>,
     model: &str,
     prompt: &str,
@@ -531,7 +529,7 @@ pub async fn run_batch(
             running: completed < total,
             item: Some(item),
         };
-        let _ = app.emit("wakeup://verification-progress", payload);
+        cockpit_core::host_runtime::emit("wakeup://verification-progress", &payload);
     }
 
     records.sort_by(|a, b| a.account_email.cmp(&b.account_email));
@@ -549,7 +547,7 @@ pub async fn run_batch(
         running: false,
         item: None,
     };
-    let _ = app.emit("wakeup://verification-progress", final_payload);
+    cockpit_core::host_runtime::emit("wakeup://verification-progress", &final_payload);
 
     let history_item = WakeupVerificationBatchHistoryItem {
         batch_id: batch_id.clone(),

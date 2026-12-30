@@ -75,6 +75,22 @@ pub trait HostRuntime: Send + Sync {
     /// Open or surface an external URL (system browser or printed URL in headless mode).
     fn open_url(&self, url: &str) -> Result<(), String>;
 
+    /// Open an OAuth login window when supported (GUI WebView) or fall back to `open_url`.
+    fn open_oauth_window(&self, _label: &str, url: &str, _incognito: bool) -> Result<(), String> {
+        self.open_url(url)
+    }
+
+    /// Close a previously opened OAuth login window (no-op in headless hosts).
+    fn close_oauth_window(&self, _label: &str) {}
+
+    /// Optional directory containing bundled application resources.
+    fn resource_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Surface the main window and optionally navigate to a page (no-op in headless hosts).
+    fn show_main_window_and_navigate(&self, _page: Option<&str>) {}
+
     /// Query or mutate OS login auto-launch registration.
     fn get_auto_launch(&self) -> Result<bool, String> {
         Err("auto-launch is not supported by this host runtime".to_string())
@@ -127,6 +143,23 @@ pub fn host_runtime() -> Arc<dyn HostRuntime> {
         .get()
         .cloned()
         .unwrap_or_else(|| Arc::new(NoopHostRuntime))
+}
+
+/// Convenience helper: serialize `payload` and emit a `DomainEvent` on the
+/// active `HostRuntime`.
+pub fn emit<T: Serialize>(name: impl Into<String>, payload: &T) {
+    let value = serde_json::to_value(payload).unwrap_or(Value::Null);
+    host_runtime().emit(DomainEvent::new(name, value));
+}
+
+/// Convenience helper: send a notification via the active `HostRuntime`.
+pub fn notify(title: impl Into<String>, body: impl Into<String>) {
+    host_runtime().notify(NotificationRequest::new(title, body));
+}
+
+/// Convenience helper: request a tray menu refresh (no-op in headless hosts).
+pub fn request_tray_refresh() {
+    host_runtime().request_tray_refresh();
 }
 
 #[cfg(test)]
