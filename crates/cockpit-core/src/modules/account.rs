@@ -1038,8 +1038,8 @@ const AUTO_SWITCH_SCOPE_ANY_GROUP: &str = "any_group";
 const AUTO_SWITCH_SCOPE_SELECTED_GROUPS: &str = "selected_groups";
 const AUTO_SWITCH_ACCOUNT_SCOPE_ALL: &str = "all_accounts";
 const AUTO_SWITCH_ACCOUNT_SCOPE_SELECTED: &str = "selected_accounts";
-const AUTO_SWITCH_POLICY_AVG_QUOTA_DESC_THEN_CREDITS_DESC_LAST_USED_ASC: &str =
-    "avg_quota_desc_then_credits_desc_then_last_used_asc";
+const AUTO_SWITCH_POLICY_WEEKLY_RESET_THEN_AVG_QUOTA_DESC_CREDITS_DESC_LAST_USED_ASC: &str =
+    "weekly_reset_asc_when_ample_then_avg_quota_desc_then_credits_desc_then_last_used_asc";
 const AUTO_SWITCH_RULE_CURRENT_DISABLED: &str = "current_disabled";
 const AUTO_SWITCH_RULE_CURRENT_QUOTA_FORBIDDEN: &str = "current_quota_forbidden";
 const AUTO_SWITCH_RULE_GROUP_BELOW_THRESHOLD: &str = "group_below_threshold";
@@ -1540,21 +1540,114 @@ fn average_quota_percentage(account: &Account) -> f64 {
     sum as f64 / quota.models.len() as f64
 }
 
-pub fn compare_auto_switch_candidates(a: &Account, b: &Account) -> std::cmp::Ordering {
+const ANTIGRAVITY_AMPLE_SHORT_WINDOW_THRESHOLD: i32 = 50;
+
+const ANTIGRAVITY_QUOTA_POOLS: [(&[&str], &[&str]); 2] = [
+    (&["gemini-5h", "gemini:5h"], &["gemini-weekly", "gemini:weekly"]),
+    (&["3p-5h", "claude:5h"], &["3p-weekly", "claude:weekly"]),
+];
+
+fn parse_quota_reset_timestamp(iso: &str) -> Option<i64> {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%:z")
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn weekly_reset_priority(account: &Account, now: i64) -> (bool, i64) {
+    let Some(quota) = account.quota.as_ref() else {
+        return (true, i64::MAX);
+    };
+    if quota.is_forbidden {
+        return (true, i64::MAX);
+    }
+
+    let mut has_upcoming_weekly_reset = false;
+    let mut all_pools_ample = true;
+    let mut earliest_reset = i64::MAX;
+
+    for (short_names, weekly_names) in ANTIGRAVITY_QUOTA_POOLS {
+        let mut pool_reset: Option<i64> = None;
+        let mut weekly_min_pct: Option<i32> = None;
+        for model in &quota.models {
+            if !weekly_names.contains(&model.name.as_str()) {
+                continue;
+            }
+            if let Some(ts) = parse_quota_reset_timestamp(&model.reset_time).filter(|ts| *ts > now)
+            {
+                pool_reset = Some(pool_reset.map_or(ts, |current| current.min(ts)));
+                weekly_min_pct = Some(
+                    weekly_min_pct.map_or(model.percentage, |current| current.min(model.percentage)),
+                );
+            }
+        }
+        let Some(reset_ts) = pool_reset else {
+            continue;
+        };
+
+        has_upcoming_weekly_reset = true;
+        earliest_reset = earliest_reset.min(reset_ts);
+
+        let short_min_pct = quota
+            .models
+            .iter()
+            .filter(|model| short_names.contains(&model.name.as_str()))
+            .map(|model| model.percentage)
+            .min();
+        let pool_ample = match short_min_pct {
+            Some(short_pct) => {
+                short_pct >= ANTIGRAVITY_AMPLE_SHORT_WINDOW_THRESHOLD
+                    && weekly_min_pct.unwrap_or(0) > 0
+            }
+            None => weekly_min_pct.unwrap_or(0) >= ANTIGRAVITY_AMPLE_SHORT_WINDOW_THRESHOLD,
+        };
+        if !pool_ample {
+            all_pools_ample = false;
+        }
+    }
+
+    let ample = has_upcoming_weekly_reset && all_pools_ample;
+    (!ample, if ample { earliest_reset } else { i64::MAX })
+}
+
+// Spend ample short-window quota before the weekly allowance is renewed.
+// Unknown or elapsed weekly resets do not establish an upcoming renewal.
+pub fn compare_weekly_reset_preference(
+    a: &Account,
+    b: &Account,
+    now: i64,
+) -> std::cmp::Ordering {
+    weekly_reset_priority(a, now).cmp(&weekly_reset_priority(b, now))
+}
+
+pub fn compare_auto_switch_candidates_at(
+    a: &Account,
+    b: &Account,
+    now: i64,
+) -> std::cmp::Ordering {
     let avg_a = average_quota_percentage(a);
     let avg_b = average_quota_percentage(b);
     let credits_a = available_ai_credits(a).unwrap_or(-1.0);
     let credits_b = available_ai_credits(b).unwrap_or(-1.0);
 
-    avg_b
-        .partial_cmp(&avg_a)
-        .unwrap_or(std::cmp::Ordering::Equal)
+    compare_weekly_reset_preference(a, b, now)
+        .then_with(|| avg_b.partial_cmp(&avg_a).unwrap_or(std::cmp::Ordering::Equal))
         .then_with(|| {
             credits_b
                 .partial_cmp(&credits_a)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .then_with(|| a.last_used.cmp(&b.last_used))
+}
+
+pub fn compare_auto_switch_candidates(a: &Account, b: &Account) -> std::cmp::Ordering {
+    compare_auto_switch_candidates_at(a, b, chrono::Utc::now().timestamp())
 }
 
 fn build_auto_switch_reason(
@@ -1573,8 +1666,9 @@ fn build_auto_switch_reason(
         selected_group_names: context.selected_group_names.clone(),
         hit_groups: context.hit_groups.clone(),
         candidate_count,
-        selected_policy: AUTO_SWITCH_POLICY_AVG_QUOTA_DESC_THEN_CREDITS_DESC_LAST_USED_ASC
-            .to_string(),
+        selected_policy:
+            AUTO_SWITCH_POLICY_WEEKLY_RESET_THEN_AVG_QUOTA_DESC_CREDITS_DESC_LAST_USED_ASC
+                .to_string(),
     }
 }
 
@@ -1603,9 +1697,10 @@ fn clear_quota_alert_cooldown(account_id: &str, threshold: i32) {
     }
 }
 
-pub fn pick_quota_alert_recommendation(
+fn pick_quota_alert_recommendation_at(
     accounts: &[Account],
     current_id: &str,
+    now: i64,
 ) -> Option<Account> {
     let mut candidates: Vec<Account> = accounts
         .iter()
@@ -1620,13 +1715,19 @@ pub fn pick_quota_alert_recommendation(
     candidates.sort_by(|a, b| {
         let avg_a = average_quota_percentage(a);
         let avg_b = average_quota_percentage(b);
-        avg_b
-            .partial_cmp(&avg_a)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        compare_weekly_reset_preference(a, b, now)
+            .then_with(|| avg_b.partial_cmp(&avg_a).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.last_used.cmp(&b.last_used))
     });
 
     candidates.into_iter().next()
+}
+
+pub fn pick_quota_alert_recommendation(
+    accounts: &[Account],
+    current_id: &str,
+) -> Option<Account> {
+    pick_quota_alert_recommendation_at(accounts, current_id, chrono::Utc::now().timestamp())
 }
 
 fn build_quota_alert_notification_text(payload: &QuotaAlertPayload) -> (String, String) {
@@ -2849,6 +2950,156 @@ fn auto_resume_regression_pool_candidates_without_legacy_pro_models() {
     account.quota.as_mut().unwrap().models[0].percentage = 0;
     assert!(!can_be_auto_switch_candidate(&account, "other", 0, &groups, false, 5));
     assert!(evaluate_auto_switch_trigger(&account, 5, "any_group", &groups, false, 5).is_some());
+}
+
+#[cfg(test)]
+mod weekly_reset_preference_tests {
+    use super::*;
+
+    fn iso_at(ts: i64) -> String {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .expect("valid timestamp")
+            .to_rfc3339()
+    }
+
+    fn account_with_models(id: &str, last_used: i64, models: Vec<(&str, i32, String)>) -> Account {
+        let token = TokenData::new("test".into(), "test".into(), 3600, None, None, None);
+        let mut account = Account::new(id.into(), format!("{id}@example.test"), token);
+        account.last_used = last_used;
+        let mut quota = crate::models::QuotaData::new();
+        for (name, percentage, reset_time) in models {
+            quota.add_model(name.into(), None, percentage, reset_time);
+        }
+        account.quota = Some(quota);
+        account
+    }
+
+    #[test]
+    fn prefers_soonest_renewing_ample_account_over_higher_quota() {
+        let now = 1_800_000_000i64;
+        let later = iso_at(now + 7200);
+        let earlier = iso_at(now + 3600);
+        let soonest = iso_at(now + 60);
+
+        let mut candidates = vec![
+            account_with_models("more_quota", 10, vec![
+                ("gemini-5h", 100, later.clone()),
+                ("gemini-weekly", 100, later.clone()),
+                ("3p-5h", 100, later.clone()),
+                ("3p-weekly", 100, later.clone()),
+            ]),
+            account_with_models("earlier", 20, vec![
+                ("gemini:5h", 50, earlier.clone()),
+                ("gemini:weekly", 60, earlier.clone()),
+                ("claude:5h", 50, later.clone()),
+                ("claude:weekly", 60, later.clone()),
+            ]),
+            account_with_models("low_short", 5, vec![
+                ("gemini-5h", 49, soonest.clone()),
+                ("gemini-weekly", 80, soonest.clone()),
+            ]),
+        ];
+
+        candidates.sort_by(|a, b| compare_auto_switch_candidates_at(a, b, now));
+        assert_eq!(candidates[0].id, "earlier");
+        assert_eq!(candidates[1].id, "more_quota");
+        assert_eq!(candidates[2].id, "low_short");
+
+        let recommended = pick_quota_alert_recommendation_at(&candidates, "other", now).unwrap();
+        assert_eq!(recommended.id, "earlier");
+    }
+
+    #[test]
+    fn ignores_unknown_invalid_and_elapsed_weekly_resets() {
+        let now = 1_800_000_000i64;
+        let elapsed = iso_at(now - 1);
+        let upcoming = iso_at(now + 3600);
+
+        let mut candidates = vec![
+            account_with_models("unknown", 10, vec![
+                ("gemini-5h", 100, String::new()),
+                ("gemini-weekly", 100, String::new()),
+            ]),
+            account_with_models("invalid", 10, vec![
+                ("gemini-5h", 100, "invalid".into()),
+                ("gemini-weekly", 100, "invalid".into()),
+            ]),
+            account_with_models("elapsed", 10, vec![
+                ("gemini-5h", 100, elapsed.clone()),
+                ("gemini-weekly", 100, elapsed),
+            ]),
+            account_with_models("upcoming", 10, vec![
+                ("gemini-5h", 60, upcoming.clone()),
+                ("gemini-weekly", 60, upcoming),
+                ("3p-5h", 100, String::new()),
+                ("3p-weekly", 100, String::new()),
+            ]),
+        ];
+
+        candidates.sort_by(|a, b| compare_auto_switch_candidates_at(a, b, now));
+        assert_eq!(candidates[0].id, "upcoming");
+    }
+
+    #[test]
+    fn retains_quota_ranking_when_weekly_reset_is_low_exhausted_or_tied() {
+        let now = 1_800_000_000i64;
+        let soon = iso_at(now + 60);
+        let later = iso_at(now + 3600);
+
+        let mut tied = vec![
+            account_with_models("less", 10, vec![
+                ("gemini-5h", 60, later.clone()),
+                ("gemini-weekly", 60, later.clone()),
+            ]),
+            account_with_models("more", 20, vec![
+                ("gemini-5h", 90, later.clone()),
+                ("gemini-weekly", 90, later.clone()),
+            ]),
+        ];
+        tied.sort_by(|a, b| compare_auto_switch_candidates_at(a, b, now));
+        assert_eq!(tied[0].id, "more");
+
+        let mut low_or_exhausted = vec![
+            account_with_models("exhausted_weekly", 10, vec![
+                ("gemini-5h", 100, soon.clone()),
+                ("gemini-weekly", 0, soon.clone()),
+            ]),
+            account_with_models("earlier_low", 10, vec![
+                ("gemini-5h", 20, soon.clone()),
+                ("gemini-weekly", 80, soon),
+            ]),
+            account_with_models("more_low", 10, vec![
+                ("gemini-5h", 40, later.clone()),
+                ("gemini-weekly", 80, later),
+            ]),
+        ];
+        low_or_exhausted.sort_by(|a, b| compare_auto_switch_candidates_at(a, b, now));
+        assert_eq!(low_or_exhausted[0].id, "more_low");
+    }
+
+    #[test]
+    fn requires_all_pools_with_upcoming_weekly_resets_to_be_ample() {
+        let now = 1_800_000_000i64;
+        let soon = iso_at(now + 1800);
+        let later = iso_at(now + 7200);
+
+        let mut candidates = vec![
+            account_with_models("half_depleted", 10, vec![
+                ("gemini-5h", 90, soon.clone()),
+                ("gemini-weekly", 90, soon.clone()),
+                ("3p-5h", 20, later.clone()),
+                ("3p-weekly", 80, later.clone()),
+            ]),
+            account_with_models("all_ample", 10, vec![
+                ("gemini-5h", 80, later.clone()),
+                ("gemini-weekly", 80, later.clone()),
+                ("3p-5h", 80, later.clone()),
+                ("3p-weekly", 80, later),
+            ]),
+        ];
+        candidates.sort_by(|a, b| compare_auto_switch_candidates_at(a, b, now));
+        assert_eq!(candidates[0].id, "all_ample");
+    }
 }
 
 #[cfg(test)]

@@ -125,9 +125,84 @@ export function resolveCurrentOrMostRecentAccount<T extends TimestampedAccount>(
   });
 }
 
+const AMPLE_SHORT_WINDOW_THRESHOLD = 50;
+
+const ANTIGRAVITY_QUOTA_POOLS: Array<{ shortNames: string[]; weeklyNames: string[] }> = [
+  { shortNames: ['gemini-5h', 'gemini:5h'], weeklyNames: ['gemini-weekly', 'gemini:weekly'] },
+  { shortNames: ['3p-5h', 'claude:5h'], weeklyNames: ['3p-weekly', 'claude:weekly'] },
+];
+
+function parseResetTimestampSeconds(iso: string | null | undefined): number | null {
+  const trimmed = iso?.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000);
+}
+
+function getAntigravityWeeklyResetPriority(
+  account: Account,
+  nowSeconds: number,
+): { ample: boolean; reset: number } {
+  const models = account.quota?.models;
+  if (!models || account.quota?.is_forbidden) {
+    return { ample: false, reset: Number.POSITIVE_INFINITY };
+  }
+
+  let hasUpcomingWeeklyReset = false;
+  let allPoolsAmple = true;
+  let earliestReset = Number.POSITIVE_INFINITY;
+
+  for (const pool of ANTIGRAVITY_QUOTA_POOLS) {
+    let poolReset: number | null = null;
+    let weeklyMinPct: number | null = null;
+    for (const model of models) {
+      if (!pool.weeklyNames.includes(model.name)) continue;
+      const resetTs = parseResetTimestampSeconds(model.reset_time);
+      if (resetTs !== null && resetTs > nowSeconds) {
+        poolReset = poolReset === null ? resetTs : Math.min(poolReset, resetTs);
+        weeklyMinPct =
+          weeklyMinPct === null ? model.percentage : Math.min(weeklyMinPct, model.percentage);
+      }
+    }
+    if (poolReset === null) continue;
+
+    hasUpcomingWeeklyReset = true;
+    earliestReset = Math.min(earliestReset, poolReset);
+
+    const shortPercentages = models
+      .filter((model) => pool.shortNames.includes(model.name))
+      .map((model) => model.percentage);
+    const poolAmple =
+      shortPercentages.length > 0
+        ? Math.min(...shortPercentages) >= AMPLE_SHORT_WINDOW_THRESHOLD && (weeklyMinPct ?? 0) > 0
+        : (weeklyMinPct ?? 0) >= AMPLE_SHORT_WINDOW_THRESHOLD;
+    if (!poolAmple) {
+      allPoolsAmple = false;
+    }
+  }
+
+  const ample = hasUpcomingWeeklyReset && allPoolsAmple;
+  return { ample, reset: ample ? earliestReset : Number.POSITIVE_INFINITY };
+}
+
+function compareWeeklyResetPriority(
+  a: { ample: boolean; reset: number },
+  b: { ample: boolean; reset: number },
+): number {
+  if (a.ample !== b.ample) {
+    return a.ample ? -1 : 1;
+  }
+  if (a.reset !== b.reset) {
+    return a.reset - b.reset;
+  }
+  return 0;
+}
+
 export function getRecommendedAntigravityAccount(
   accounts: Account[],
   currentId: string | null | undefined,
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): Account | null {
   if (accounts.length <= 1) return null;
   const others = accounts.filter((account) => {
@@ -145,14 +220,43 @@ export function getRecommendedAntigravityAccount(
     return total / account.quota.models.length;
   };
 
-  return others.reduce((best, candidate) => (
-    getScore(candidate) > getScore(best) ? candidate : best
-  ));
+  return others.reduce((best, candidate) => {
+    const resetDiff = compareWeeklyResetPriority(
+      getAntigravityWeeklyResetPriority(candidate, nowSeconds),
+      getAntigravityWeeklyResetPriority(best, nowSeconds),
+    );
+    if (resetDiff !== 0) {
+      return resetDiff < 0 ? candidate : best;
+    }
+    return getScore(candidate) > getScore(best) ? candidate : best;
+  });
+}
+
+function getCodexWeeklyResetPriority(
+  account: CodexAccount,
+  nowSeconds: number,
+): { ample: boolean; reset: number } {
+  const quota = account.quota;
+  if (!quota) {
+    return { ample: false, reset: Number.POSITIVE_INFINITY };
+  }
+  const ample =
+    quota.hourly_window_present !== false &&
+    quota.hourly_percentage >= AMPLE_SHORT_WINDOW_THRESHOLD &&
+    (quota.weekly_window_present === false || quota.weekly_percentage > 0);
+  const reset =
+    quota.weekly_window_present !== false &&
+    quota.weekly_reset_time != null &&
+    quota.weekly_reset_time > nowSeconds
+      ? quota.weekly_reset_time
+      : Number.POSITIVE_INFINITY;
+  return { ample, reset: ample ? reset : Number.POSITIVE_INFINITY };
 }
 
 export function getRecommendedCodexAccount(
   accounts: CodexAccount[],
   currentId: string | null | undefined,
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): CodexAccount | null {
   if (accounts.length <= 1) return null;
   const others = accounts.filter((account) => account.id !== currentId && Boolean(account.quota));
@@ -163,9 +267,16 @@ export function getRecommendedCodexAccount(
     return (account.quota.hourly_percentage + account.quota.weekly_percentage) / 2;
   };
 
-  return others.reduce((best, candidate) => (
-    getScore(candidate) > getScore(best) ? candidate : best
-  ));
+  return others.reduce((best, candidate) => {
+    const resetDiff = compareWeeklyResetPriority(
+      getCodexWeeklyResetPriority(candidate, nowSeconds),
+      getCodexWeeklyResetPriority(best, nowSeconds),
+    );
+    if (resetDiff !== 0) {
+      return resetDiff < 0 ? candidate : best;
+    }
+    return getScore(candidate) > getScore(best) ? candidate : best;
+  });
 }
 
 export function getRecommendedClaudeAccount(

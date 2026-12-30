@@ -912,7 +912,9 @@ pub fn compare_weekly_reset_preference(
     let priority = |account: &CodexAccount| {
         let quota = account.quota.as_ref();
         let ample = quota.is_some_and(|q| {
-            q.hourly_window_present != Some(false) && q.hourly_percentage >= 50
+            q.hourly_window_present != Some(false)
+                && q.hourly_percentage >= 50
+                && (q.weekly_window_present == Some(false) || q.weekly_percentage > 0)
         });
         let reset = quota
             .filter(|q| q.weekly_window_present != Some(false))
@@ -1246,6 +1248,19 @@ mod weekly_reset_preference_tests {
             candidate("more_low", 40, Some(now + 3600)),
         ]).unwrap();
         assert_eq!(selected.id, "more_low");
+    }
+
+    #[test]
+    fn weekly_reset_preference_excludes_zero_weekly_quota_from_ample() {
+        let now = chrono::Utc::now().timestamp();
+        let mut exhausted = candidate("exhausted_weekly", 100, Some(now + 60)).account;
+        exhausted.quota.as_mut().unwrap().weekly_percentage = 0;
+        let healthy = candidate("healthy_later", 80, Some(now + 7200)).account;
+
+        assert_eq!(
+            compare_weekly_reset_preference(&healthy, &exhausted, now),
+            std::cmp::Ordering::Less
+        );
     }
 }
 

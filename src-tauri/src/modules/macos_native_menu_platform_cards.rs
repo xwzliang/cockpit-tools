@@ -799,10 +799,11 @@
             if modules::codex_instance::is_api_service_bind_account_id(id) {
                 return None;
             }
+            let now = chrono::Utc::now().timestamp();
             accounts
                 .iter()
                 .filter(|account| account.id != id && account.quota.is_some())
-                .max_by(|left, right| {
+                .min_by(|left, right| {
                     let score_left = left
                         .quota
                         .as_ref()
@@ -813,7 +814,8 @@
                         .as_ref()
                         .map(|quota| quota.hourly_percentage + quota.weekly_percentage)
                         .unwrap_or(-1);
-                    score_left.cmp(&score_right)
+                    modules::codex_account::compare_weekly_reset_preference(left, right, now)
+                        .then_with(|| score_right.cmp(&score_left))
                 })
                 .map(|account| account.id.clone())
         });
