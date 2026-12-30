@@ -1069,7 +1069,9 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
     ),
     current_account_refresh_minutes: loadCurrentAccountRefreshMinutesMap(),
     verification_records: safeGetLocalStorageItem('agtools.mfa.vault.v2'),
-    verification_history: safeGetLocalStorageItem('agtools.mfa.vault.history'),
+    verification_history:
+      safeGetLocalStorageItem('agtools.2fa.query.history.v1') ??
+      safeGetLocalStorageItem('agtools.mfa.vault.history'),
     platform_layout_config: safeGetLocalStorageItem('agtools.platform_layout.v1'),
     platform_layout_custom_icons: safeGetLocalStorageItem('agtools.platform_layout.custom_icons.v1'),
     compact_group_order: safeGetLocalStorageItem('compactGroupOrder'),
@@ -1165,7 +1167,7 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
   const legacyHistoryKey = ['mfa', 'vault', 'history'].join('_');
   const legacyHistory = (bundle as Record<string, any>)[legacyHistoryKey];
   const history = bundle.verification_history !== undefined ? bundle.verification_history : legacyHistory;
-  if (history !== undefined) safeSetLocalStorageItem('agtools.mfa.vault.history', history);
+  if (history !== undefined) safeSetLocalStorageItem('agtools.2fa.query.history.v1', history);
   if (bundle.platform_layout_config !== undefined) safeSetLocalStorageItem('agtools.platform_layout.v1', bundle.platform_layout_config);
   if (bundle.platform_layout_custom_icons !== undefined) safeSetLocalStorageItem('agtools.platform_layout.custom_icons.v1', bundle.platform_layout_custom_icons);
   if (bundle.compact_group_order !== undefined) safeSetLocalStorageItem('compactGroupOrder', bundle.compact_group_order);
