@@ -1557,20 +1557,27 @@ fn build_default_client_auth_session_from_base(
     Value::Object(session)
 }
 
-fn build_default_client_auth_session(account: &WorkbuddyAccount) -> Value {
+pub fn build_default_client_auth_session(account: &WorkbuddyAccount) -> Value {
     build_default_client_auth_session_from_base(account, None)
 }
 
-fn contains_encrypted_wrapper(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            if obj.get("$wbEncrypted").is_some() {
-                return true;
-            }
-            obj.values().any(contains_encrypted_wrapper)
+pub fn contains_encrypted_wrapper(value: &Value) -> bool {
+    crate::modules::workbuddy_auth_crypto::contains_encrypted_wrapper(value)
+}
+
+fn sync_root_token_fields(session: &mut serde_json::Map<String, Value>, account: &WorkbuddyAccount) {
+    // WorkBuddy 5.12.1+ reads top-level token fields in addition to auth.accessToken.
+    for key in ["accessToken", "access_token", "token"] {
+        if session.contains_key(key) {
+            session.insert(key.to_string(), Value::String(account.access_token.clone()));
         }
-        Value::Array(items) => items.iter().any(contains_encrypted_wrapper),
-        _ => false,
+    }
+    if let Some(refresh_token) = account.refresh_token.as_deref() {
+        for key in ["refreshToken", "refresh_token"] {
+            if session.contains_key(key) {
+                session.insert(key.to_string(), Value::String(refresh_token.to_string()));
+            }
+        }
     }
 }
 
@@ -1586,7 +1593,16 @@ pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayloa
     let secret = fs::read_to_string(&auth_file)
         .map_err(|e| format!("读取本机 WorkBuddy 登录信息失败: {}", e))?;
 
-    let parsed_json = serde_json::from_str::<Value>(&secret).ok();
+    let parsed_json = serde_json::from_str::<Value>(&secret)
+        .ok()
+        .map(|raw| {
+            if contains_encrypted_wrapper(&raw) {
+                crate::modules::workbuddy_auth_crypto::decode_session(&raw)
+            } else {
+                Ok(raw)
+            }
+        })
+        .transpose()?;
     let token_candidate = parsed_json
         .as_ref()
         .and_then(parse_local_access_token)
@@ -1617,42 +1633,130 @@ pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayloa
     Ok(Some(payload))
 }
 
+fn verify_written_login(
+    account: &WorkbuddyAccount,
+    auth_file: &Path,
+    written: &str,
+) -> Result<(), String> {
+    let written_json: Value = serde_json::from_str(written)
+        .map_err(|e| format!("校验 WorkBuddy 登录信息 JSON 失败: {}", e))?;
+    let written_json = if contains_encrypted_wrapper(&written_json) {
+        crate::modules::workbuddy_auth_crypto::decode_session(&written_json)?
+    } else {
+        written_json
+    };
+    let written_token = written_json
+        .get("auth")
+        .and_then(|auth| auth.get("accessToken"))
+        .and_then(|value| value.as_str());
+    let root_tokens_match = ["accessToken", "access_token", "token"]
+        .into_iter()
+        .all(|field| {
+            written_json.get(field).is_none_or(|token| {
+                token
+                    .as_str()
+                    .and_then(normalize_local_workbuddy_token)
+                    .as_deref()
+                    == Some(account.access_token.as_str())
+            })
+        });
+    if written_token != Some(account.access_token.as_str()) || !root_tokens_match {
+        return Err(format!(
+            "校验 WorkBuddy 登录信息失败，未写入目标账号: {}",
+            auth_file.display()
+        ));
+    }
+    for key in ["account", "auth", "accounts", "allAccounts"] {
+        if written_json.get(key).is_none() {
+            return Err(format!("校验 WorkBuddy 登录信息失败，缺少官方字段 {}", key));
+        }
+    }
+    Ok(())
+}
+
 pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(), String> {
     let auth_file = get_default_workbuddy_auth_file_path()
         .ok_or_else(|| "无法定位默认 WorkBuddy 登录信息路径".to_string())?;
-    if let Some(raw) = account.auth_raw.as_ref() {
-        if contains_encrypted_wrapper(raw) {
-            return Err(
-                "当前 WorkBuddy 登录文件包含官方加密字段，未取得官方密钥，已停止覆盖以避免破坏登录状态"
-                    .to_string(),
-            );
-        }
-    }
     let marker_path = workbuddy_logout_marker_path(&auth_file);
     let marker_hash_before: Option<[u8; 32]> = fs::read(&marker_path)
         .ok()
         .map(|bytes| Sha256::digest(&bytes).into());
-    if auth_file.exists() {
-        let existing =
-            fs::read(&auth_file).map_err(|e| format!("读取现有 WorkBuddy 登录信息失败: {}", e))?;
-        let existing_json: Value = serde_json::from_slice(&existing)
-            .map_err(|e| format!("现有 WorkBuddy 登录信息不是有效 JSON，已停止覆盖: {}", e))?;
-        if contains_encrypted_wrapper(&existing_json) {
-            return Err(
-                "当前 WorkBuddy 登录文件包含官方加密字段，未取得官方密钥，已停止覆盖以避免破坏登录状态"
-                    .to_string(),
-            );
+
+    let existing = if auth_file.exists() {
+        Some(fs::read(&auth_file).map_err(|e| format!("读取现有 WorkBuddy 登录信息失败: {}", e))?)
+    } else {
+        None
+    };
+    let existing_json = existing
+        .as_deref()
+        .map(serde_json::from_slice::<Value>)
+        .transpose()
+        .map_err(|e| format!("现有 WorkBuddy 登录信息不是有效 JSON，已停止覆盖: {}", e))?;
+
+    let encrypt = existing_json
+        .as_ref()
+        .is_some_and(contains_encrypted_wrapper)
+        || account
+            .auth_raw
+            .as_ref()
+            .is_some_and(contains_encrypted_wrapper)
+        || account
+            .profile_raw
+            .as_ref()
+            .is_some_and(contains_encrypted_wrapper);
+
+    let mut decoded_account = account.clone();
+    let decoded_existing;
+    let base_session = if encrypt {
+        crate::modules::workbuddy_auth_crypto::prepare()?;
+        decoded_account.auth_raw = account
+            .auth_raw
+            .as_ref()
+            .map(crate::modules::workbuddy_auth_crypto::decode_session)
+            .transpose()?;
+        decoded_account.profile_raw = account
+            .profile_raw
+            .as_ref()
+            .map(|profile| {
+                let session = serde_json::json!({ "account": profile });
+                crate::modules::workbuddy_auth_crypto::decode_session(&session)
+                    .map(|decoded| decoded["account"].clone())
+            })
+            .transpose()?;
+        decoded_existing = existing_json
+            .as_ref()
+            .map(crate::modules::workbuddy_auth_crypto::decode_session)
+            .transpose()?;
+        decoded_existing.as_ref()
+    } else {
+        existing_json.as_ref()
+    };
+
+    let mut session = match base_session {
+        Some(existing) => {
+            build_default_client_auth_session_from_base(&decoded_account, Some(existing))
         }
-        let expected_hash: [u8; 32] = Sha256::digest(&existing).into();
+        None => build_default_client_auth_session(&decoded_account),
+    };
+    if let Some(obj) = session.as_object_mut() {
+        sync_root_token_fields(obj, &decoded_account);
+    }
+    let session = if encrypt {
+        let template = existing_json.as_ref().or(account.auth_raw.as_ref());
+        crate::modules::workbuddy_auth_crypto::encode_session(&session, template)?
+    } else {
+        session
+    };
+    let content =
+        serde_json::to_string_pretty(&session).map_err(|e| format!("序列化登录信息失败: {}", e))?;
+    verify_written_login(account, &auth_file, &content)?;
+
+    if let Some(existing_bytes) = existing.as_deref() {
+        let expected_hash: [u8; 32] = Sha256::digest(existing_bytes).into();
         let written = crate::modules::atomic_write::write_string_atomic_if_hash_matches(
             &auth_file,
             expected_hash,
-            || {
-                let session =
-                    build_default_client_auth_session_from_base(account, Some(&existing_json));
-                serde_json::to_string_pretty(&session)
-                    .map_err(|e| format!("序列化登录信息失败: {}", e))
-            },
+            || Ok(content.clone()),
         )
         .map_err(|e| format!("写入 WorkBuddy 登录信息失败: {}", e))?;
         if !written {
@@ -1661,9 +1765,6 @@ pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(),
             );
         }
     } else {
-        let session = build_default_client_auth_session(account);
-        let content = serde_json::to_string_pretty(&session)
-            .map_err(|e| format!("序列化登录信息失败: {}", e))?;
         crate::modules::atomic_write::write_string_atomic(&auth_file, &content)
             .map_err(|e| format!("写入 WorkBuddy 登录信息失败: {}", e))?;
     }
@@ -1676,23 +1777,7 @@ pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(),
 
     let written = fs::read_to_string(&auth_file)
         .map_err(|e| format!("校验 WorkBuddy 登录信息失败: {}", e))?;
-    let written_json: Value = serde_json::from_str(&written)
-        .map_err(|e| format!("校验 WorkBuddy 登录信息 JSON 失败: {}", e))?;
-    let written_token = written_json
-        .get("auth")
-        .and_then(|auth| auth.get("accessToken"))
-        .and_then(|value| value.as_str());
-    if written_token != Some(account.access_token.as_str()) {
-        return Err(format!(
-            "校验 WorkBuddy 登录信息失败，未写入目标账号: {}",
-            auth_file.display()
-        ));
-    }
-    for key in ["account", "auth", "accounts", "allAccounts"] {
-        if written_json.get(key).is_none() {
-            return Err(format!("校验 WorkBuddy 登录信息失败，缺少官方字段 {}", key));
-        }
-    }
+    verify_written_login(account, &auth_file, &written)?;
 
     Ok(())
 }

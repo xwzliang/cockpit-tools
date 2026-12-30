@@ -6,6 +6,7 @@
 //! 当前真实落盘结构同步正文并重映射索引。
 
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -123,6 +124,7 @@ pub fn transfer_local_sessions(
 
     report.updated_session_rows += remap_workbuddy_database_user_id(
         &config_dir.join("workbuddy.db"),
+        source_uid,
         target_uid,
         &backup_root.join("database"),
     )?;
@@ -224,8 +226,75 @@ fn account_has_history(extension_data_dir: &Path, uid: &str) -> Result<bool, Str
     Ok(false)
 }
 
+fn session_index_columns(connection: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
+    connection
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+// 5.12+ resolves a local project by its primary/create folder. Reuse a
+// matching active space only when its identity AND full set of bound folders
+// agree. Keep the source space (and its own settings) for the return switch.
+fn matching_local_spaces(
+    conn: &Connection,
+    columns: &HashSet<String>,
+    source_uid: &str,
+    target_uid: &str,
+) -> rusqlite::Result<bool> {
+    if ![
+        "transport",
+        "device_id",
+        "name",
+        "primary_folder_path",
+        "create_folder_path",
+        "source_kind",
+        "status",
+        "created_at",
+    ]
+    .iter()
+    .all(|name| columns.contains(*name))
+        || !conn.query_row(
+            "SELECT count(*)=2 FROM pragma_table_info('space_folders') WHERE name IN ('space_id','path')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE matching_spaces(source TEXT PRIMARY KEY, destination TEXT NOT NULL)",
+    )?;
+    conn.execute(
+        "WITH local AS MATERIALIZED (
+             SELECT id, user_id, device_id, name, source_kind, created_at,
+                    COALESCE(primary_folder_path,create_folder_path) AS folder
+             FROM spaces
+             WHERE user_id IN (?1,?2) AND transport='local' AND status='active'
+               AND (deleted_at IS NULL OR deleted_at=-1)
+               AND COALESCE(primary_folder_path,create_folder_path,'') != ''
+         ), folders AS (
+             SELECT space_id, json_group_array(path) AS paths FROM (
+                 SELECT space_id,path FROM space_folders JOIN local ON local.id=space_id
+                 ORDER BY space_id,path
+             ) GROUP BY space_id
+         ), ranked AS (
+             SELECT id,user_id,first_value(id) OVER (
+                 PARTITION BY device_id,name,source_kind,folder,paths
+                 ORDER BY (user_id=?2) DESC,created_at,id
+             ) AS destination
+             FROM local LEFT JOIN folders ON space_id=id
+         )
+         INSERT INTO temp.matching_spaces SELECT id,destination FROM ranked
+         WHERE user_id=?1 AND id!=destination",
+        [source_uid, target_uid],
+    )?;
+    Ok(true)
+}
+
 fn remap_workbuddy_database_user_id(
     db_path: &Path,
+    source_uid: &str,
     target_uid: &str,
     backup_root: &Path,
 ) -> Result<usize, String> {
@@ -244,25 +313,55 @@ fn remap_workbuddy_database_user_id(
         .busy_timeout(Duration::from_secs(5))
         .map_err(|error| format!("设置 WorkBuddy 会话数据库超时失败: {}", error))?;
 
-    let has_sessions_table: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
-            [],
-            |row| row.get(0),
-        )
+    let columns = session_index_columns(&connection, "sessions")
         .map_err(|error| format!("检查 WorkBuddy 会话数据库结构失败: {}", error))?;
-    if !has_sessions_table {
+    if columns.is_empty() {
         return Ok(0);
     }
 
-    let update_count: usize = connection
+    // Cached cloud rows remain owned by their original account.
+    let local_transport = if columns.contains("transport") {
+        " AND transport = 'local'"
+    } else {
+        ""
+    };
+    let space_columns = session_index_columns(&connection, "spaces")
+        .map_err(|error| format!("检查 WorkBuddy 工作空间数据库结构失败: {}", error))?;
+    let has_spaces = !space_columns.is_empty();
+    let has_space_id = has_spaces && columns.contains("space_id");
+    let reuse = has_space_id
+        && matching_local_spaces(&connection, &space_columns, source_uid, target_uid)
+            .map_err(|error| format!("读取 WorkBuddy 工作空间索引失败: {}", error))?;
+    let mut space_filter =
+        "user_id = ?1 AND user_id != ?2 AND (deleted_at IS NULL OR deleted_at = -1)".to_owned();
+    if space_columns.contains("transport") {
+        space_filter.push_str(" AND transport = 'local'");
+    }
+    if reuse {
+        space_filter.push_str(" AND id NOT IN (SELECT source FROM temp.matching_spaces)");
+    }
+
+    let session_updates: bool = connection
         .query_row(
-            "SELECT COUNT(*) FROM sessions WHERE user_id != ?1 AND deleted_at IS NULL",
-            [target_uid],
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id = ?1 AND user_id != ?2 AND (deleted_at IS NULL OR deleted_at = -1){local_transport})"
+            ),
+            [source_uid, target_uid],
             |row| row.get(0),
         )
         .map_err(|error| format!("读取 WorkBuddy 会话索引失败: {}", error))?;
-    if update_count == 0 {
+    let space_updates: bool = if has_spaces {
+        connection
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM spaces WHERE {space_filter})"),
+                [source_uid, target_uid],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("读取 WorkBuddy 工作空间索引失败: {}", error))?
+    } else {
+        false
+    };
+    if !session_updates && !space_updates {
         return Ok(0);
     }
 
@@ -278,15 +377,45 @@ fn remap_workbuddy_database_user_id(
     let transaction = connection
         .transaction()
         .map_err(|error| format!("开启 WorkBuddy 会话数据库事务失败: {}", error))?;
+    let space_changed = if has_spaces {
+        transaction
+            .execute(
+                &format!("UPDATE spaces SET user_id = ?2 WHERE {space_filter}"),
+                [source_uid, target_uid],
+            )
+            .map_err(|error| format!("更新 WorkBuddy 工作空间 user_id 失败: {}", error))?
+    } else {
+        0
+    };
+    let mut assignment = String::from("user_id = ?2");
+    if has_space_id {
+        assignment.push_str(", space_id = CASE WHEN space_id IS NULL OR space_id='-1' THEN space_id ");
+        if reuse {
+            assignment.push_str(
+                "WHEN space_id IN (SELECT source FROM temp.matching_spaces)
+                 THEN (SELECT destination FROM temp.matching_spaces WHERE source=sessions.space_id) ",
+            );
+        }
+        assignment.push_str(
+            "WHEN space_id IN (SELECT id FROM spaces WHERE user_id=?2 AND (deleted_at IS NULL OR deleted_at=-1))
+             THEN space_id ELSE NULL END",
+        );
+    }
     let changed = transaction
         .execute(
-            "UPDATE sessions SET user_id = ?1 WHERE user_id != ?1 AND deleted_at IS NULL",
-            [target_uid],
+            &format!(
+                "UPDATE sessions SET {assignment} WHERE user_id = ?1 AND user_id != ?2 AND (deleted_at IS NULL OR deleted_at = -1){local_transport}"
+            ),
+            [source_uid, target_uid],
         )
         .map_err(|error| format!("更新 WorkBuddy 会话 user_id 失败: {}", error))?;
     transaction
         .commit()
         .map_err(|error| format!("提交 WorkBuddy 会话数据库事务失败: {}", error))?;
+    logger::log_info(&format!(
+        "[WorkBuddy Session Transfer] 数据库 user_id 重映射: sessions={}, spaces={}",
+        changed, space_changed
+    ));
     Ok(changed)
 }
 
@@ -389,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn remaps_all_active_sessions_and_preserves_deleted_sessions() {
+    fn remaps_only_source_active_local_sessions_and_preserves_other_and_deleted() {
         let temp = TestDir::new();
         let db_path = temp.0.join("workbuddy.db");
         let connection = Connection::open(&db_path).unwrap();
@@ -399,39 +528,107 @@ mod tests {
                     id TEXT PRIMARY KEY,
                     cwd TEXT NOT NULL,
                     user_id TEXT NOT NULL,
+                    transport TEXT NOT NULL,
                     status TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
                     deleted_at INTEGER
                 );
-                INSERT INTO sessions VALUES ('a', '/', 'source', 'Done', 1, 2, NULL);
-                INSERT INTO sessions VALUES ('b', '/', 'other', 'Done', 1, 2, NULL);
-                INSERT INTO sessions VALUES ('c', '/', 'source', 'Done', 1, 2, 3);
-                INSERT INTO sessions VALUES ('d', '/', 'target', 'Done', 1, 2, NULL);",
+                INSERT INTO sessions VALUES ('a', '/', 'source', 'local', 'Done', 1, 2, NULL);
+                INSERT INTO sessions VALUES ('a2', '/', 'source', 'local', 'Done', 1, 2, -1);
+                INSERT INTO sessions VALUES ('cloud', '/', 'source', 'cloud', 'Done', 1, 2, -1);
+                INSERT INTO sessions VALUES ('b', '/', 'other', 'local', 'Done', 1, 2, NULL);
+                INSERT INTO sessions VALUES ('c', '/', 'source', 'local', 'Done', 1, 2, 3);
+                INSERT INTO sessions VALUES ('d', '/', 'target', 'local', 'Done', 1, 2, NULL);",
             )
             .unwrap();
         drop(connection);
 
-        let changed =
-            remap_workbuddy_database_user_id(&db_path, "target", &temp.0.join("backup")).unwrap();
+        let changed = remap_workbuddy_database_user_id(
+            &db_path,
+            "source",
+            "target",
+            &temp.0.join("backup"),
+        )
+        .unwrap();
         assert_eq!(changed, 2);
 
         let connection = Connection::open(&db_path).unwrap();
-        let active_non_target: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL AND user_id != 'target'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let deleted_user: String = connection
-            .query_row("SELECT user_id FROM sessions WHERE id = 'c'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(active_non_target, 0);
-        assert_eq!(deleted_user, "source");
+        let owner = |id: &str| {
+            connection
+                .query_row("SELECT user_id FROM sessions WHERE id = ?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(owner("a"), "target");
+        assert_eq!(owner("a2"), "target");
+        assert_eq!(owner("cloud"), "source");
+        assert_eq!(owner("b"), "other");
+        assert_eq!(owner("c"), "source");
+        assert_eq!(owner("d"), "target");
         assert!(temp.0.join("backup/workbuddy.db").is_file());
+    }
+
+    #[test]
+    fn remaps_matching_spaces_and_preserves_source_space_for_return_switch() {
+        let temp = TestDir::new();
+        let db_path = temp.0.join("workbuddy.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE spaces (
+                id TEXT PRIMARY KEY, user_id TEXT, device_id TEXT, name TEXT,
+                primary_folder_path TEXT, create_folder_path TEXT,
+                source_kind TEXT, transport TEXT, status TEXT,
+                created_at INTEGER, deleted_at INTEGER
+            );
+            CREATE TABLE space_folders (space_id TEXT, path TEXT);
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, user_id TEXT, space_id TEXT,
+                transport TEXT, deleted_at INTEGER
+            );
+            INSERT INTO spaces VALUES
+                ('s1', 'source', 'dev', 'repo', '/repo', NULL, 'dir', 'local', 'active', 1, -1),
+                ('s2', 'target', 'dev', 'repo', '/repo', NULL, 'dir', 'local', 'active', 2, -1),
+                ('solo', 'source', 'dev', 'solo', '/solo', NULL, 'dir', 'local', 'active', 3, -1);
+            INSERT INTO space_folders VALUES ('s1', '/repo'), ('s2', '/repo'), ('solo', '/solo');
+            INSERT INTO sessions VALUES
+                ('sess-match', 'source', 's1', 'local', -1),
+                ('sess-solo', 'source', 'solo', 'local', -1),
+                ('sess-cloud', 'source', 's1', 'cloud', -1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let changed = remap_workbuddy_database_user_id(
+            &db_path,
+            "source",
+            "target",
+            &temp.0.join("backup"),
+        )
+        .unwrap();
+        assert_eq!(changed, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let sess = |id: &str| {
+            conn.query_row(
+                "SELECT user_id || ':' || COALESCE(space_id, '-') FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let space_owner = |id: &str| {
+            conn.query_row("SELECT user_id FROM spaces WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(sess("sess-match"), "target:s2");
+        assert_eq!(sess("sess-solo"), "target:solo");
+        assert_eq!(sess("sess-cloud"), "source:s1");
+        assert_eq!(space_owner("s1"), "source");
+        assert_eq!(space_owner("solo"), "target");
     }
 
     #[test]
@@ -440,6 +637,7 @@ mod tests {
         assert_eq!(
             remap_workbuddy_database_user_id(
                 &temp.0.join("missing.db"),
+                "source",
                 "target",
                 &temp.0.join("backup")
             )
