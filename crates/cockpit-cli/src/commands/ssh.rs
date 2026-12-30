@@ -30,6 +30,8 @@ pub enum SshCmd {
     SyncCodex { server_id: String },
     /// Sync current Antigravity account to a specific server
     SyncAntigravity { server_id: String },
+    /// Sync current WorkBuddy account to a specific server
+    SyncWorkbuddy { server_id: String },
     /// Refresh synced Codex credentials on all servers
     RefreshCodex,
     /// Refresh synced Antigravity credentials (optional lead seconds)
@@ -37,6 +39,8 @@ pub enum SshCmd {
         #[arg(long, default_value_t = 300)]
         lead_seconds: i64,
     },
+    /// Refresh synced WorkBuddy credentials on all servers
+    RefreshWorkbuddy,
 }
 
 #[derive(Tabled)]
@@ -181,6 +185,21 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.sync_antigravity", &res)
         }
+        SshCmd::SyncWorkbuddy { server_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.sync_workbuddy",
+                json!({ "server_id": server_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.sync_workbuddy", &val);
+            }
+            let res = ssh_server::sync_current_workbuddy_account_to_server(Some(server_id))
+                .await
+                .map_err(CliError::network)?;
+            ctx.emit_ok("ssh.sync_workbuddy", &res)
+        }
         SshCmd::RefreshCodex => {
             if let Some(val) =
                 crate::ipc_client::maybe_forward(ctx, "ssh.refresh_codex", json!({})).await?
@@ -206,6 +225,17 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
                 .await
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.refresh_antigravity", &res)
+        }
+        SshCmd::RefreshWorkbuddy => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "ssh.refresh_workbuddy", json!({})).await?
+            {
+                return ctx.emit_ok("ssh.refresh_workbuddy", &val);
+            }
+            let res = ssh_server::refresh_synced_workbuddy_credentials()
+                .await
+                .map_err(CliError::network)?;
+            ctx.emit_ok("ssh.refresh_workbuddy", &res)
         }
     }
 }

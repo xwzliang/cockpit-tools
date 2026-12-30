@@ -5,26 +5,32 @@ import type {
   SshCodexSyncResult,
   SshServer,
   SshServerDraft,
+  SshWorkbuddySyncResult,
 } from '../types/sshServer';
 
 interface SshServerState {
   servers: SshServer[];
   selectedServerId: string | null;
   selectedAntigravityServerId: string | null;
+  selectedWorkbuddyServerId: string | null;
   loading: boolean;
   error: string | null;
   lastSyncResult: SshCodexSyncResult | null;
   lastAntigravitySyncResult: SshAntigravitySyncResult | null;
+  lastWorkbuddySyncResult: SshWorkbuddySyncResult | null;
   fetchServers: () => Promise<void>;
   upsertServer: (draft: SshServerDraft) => Promise<void>;
   deleteServer: (serverId: string) => Promise<void>;
-  selectServer: (serverId: string | null, platform?: "codex" | "antigravity") => Promise<void>;
+  selectServer: (serverId: string | null, platform?: 'codex' | 'antigravity' | 'workbuddy') => Promise<void>;
   testConnection: (serverId: string) => Promise<string>;
   syncNow: (serverId?: string | null) => Promise<SshCodexSyncResult>;
   syncAntigravityNow: (serverId?: string | null) => Promise<SshAntigravitySyncResult>;
   syncAntigravityAccount: (serverId: string, accountId: string) => Promise<SshAntigravitySyncResult>;
+  syncWorkbuddyNow: (serverId?: string | null) => Promise<SshWorkbuddySyncResult>;
+  syncWorkbuddyAccount: (serverId: string, accountId: string) => Promise<SshWorkbuddySyncResult>;
   applySyncResult: (result: SshCodexSyncResult) => void;
   applyAntigravitySyncResult: (result: SshAntigravitySyncResult) => void;
+  applyWorkbuddySyncResult: (result: SshWorkbuddySyncResult) => void;
 }
 
 function selectedIdFromList(selectedServerId: string | null, servers: SshServer[]) {
@@ -37,10 +43,12 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
   servers: [],
   selectedServerId: null,
   selectedAntigravityServerId: null,
+  selectedWorkbuddyServerId: null,
   loading: false,
   error: null,
   lastSyncResult: null,
   lastAntigravitySyncResult: null,
+  lastWorkbuddySyncResult: null,
 
   fetchServers: async () => {
     set({ loading: true, error: null });
@@ -49,7 +57,8 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
       set({
         servers: list.servers,
         selectedServerId: selectedIdFromList(list.selected_server_id, list.servers),
-      selectedAntigravityServerId: selectedIdFromList(list.selected_antigravity_server_id, list.servers),
+        selectedAntigravityServerId: selectedIdFromList(list.selected_antigravity_server_id, list.servers),
+        selectedWorkbuddyServerId: selectedIdFromList(list.selected_workbuddy_server_id ?? null, list.servers),
         loading: false,
       });
     } catch (error) {
@@ -63,6 +72,7 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
       servers: list.servers,
       selectedServerId: selectedIdFromList(list.selected_server_id, list.servers),
       selectedAntigravityServerId: selectedIdFromList(list.selected_antigravity_server_id, list.servers),
+      selectedWorkbuddyServerId: selectedIdFromList(list.selected_workbuddy_server_id ?? null, list.servers),
       error: null,
     });
   },
@@ -73,6 +83,7 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
       servers: list.servers,
       selectedServerId: selectedIdFromList(list.selected_server_id, list.servers),
       selectedAntigravityServerId: selectedIdFromList(list.selected_antigravity_server_id, list.servers),
+      selectedWorkbuddyServerId: selectedIdFromList(list.selected_workbuddy_server_id ?? null, list.servers),
       error: null,
     });
   },
@@ -83,6 +94,7 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
       servers: list.servers,
       selectedServerId: selectedIdFromList(list.selected_server_id, list.servers),
       selectedAntigravityServerId: selectedIdFromList(list.selected_antigravity_server_id, list.servers),
+      selectedWorkbuddyServerId: selectedIdFromList(list.selected_workbuddy_server_id ?? null, list.servers),
       error: null,
     });
   },
@@ -117,6 +129,25 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
     return result;
   },
 
+  syncWorkbuddyNow: async (serverId) => {
+    const result = await sshServerService.syncCurrentWorkbuddyAccountToSshServer(
+      serverId ?? get().selectedWorkbuddyServerId,
+    );
+    get().applyWorkbuddySyncResult(result);
+    void get().fetchServers();
+    return result;
+  },
+
+  syncWorkbuddyAccount: async (serverId, accountId) => {
+    const result = await sshServerService.syncWorkbuddyAccountToSshServer(
+      serverId,
+      accountId,
+    );
+    get().applyWorkbuddySyncResult(result);
+    void get().fetchServers();
+    return result;
+  },
+
   applySyncResult: (result) => {
     set((state) => ({
       lastSyncResult: result,
@@ -147,6 +178,27 @@ export const useSshServerStore = create<SshServerState>((set, get) => ({
           ? {
               ...server,
               last_antigravity_sync: {
+                account_id: result.account_id,
+                account_email: result.account_email,
+                bundle_hash: result.bundle_hash,
+                synced_at: result.synced_at,
+                verified: result.verified,
+                error: result.error,
+              },
+            }
+          : server,
+      ),
+    }));
+  },
+
+  applyWorkbuddySyncResult: (result) => {
+    set((state) => ({
+      lastWorkbuddySyncResult: result,
+      servers: state.servers.map((server) =>
+        server.id === result.server_id
+          ? {
+              ...server,
+              last_workbuddy_sync: {
                 account_id: result.account_id,
                 account_email: result.account_email,
                 bundle_hash: result.bundle_hash,

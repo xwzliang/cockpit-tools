@@ -321,6 +321,12 @@ pub async fn inject_workbuddy_to_vscode(
 
     let _ = crate::modules::tray::update_tray_menu(&app);
 
+    if let Some(ssh_result) =
+        crate::modules::ssh_server::sync_selected_server_after_workbuddy_switch(&account).await
+    {
+        let _ = app.emit("workbuddy:ssh-sync-result", &ssh_result);
+    }
+
     if let Some(err) = launch_warning {
         logger::log_warn(&format!(
             "[WorkBuddy Switch] 切号完成但启动失败：account_id={}, email={}, elapsed={}ms, error={}",

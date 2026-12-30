@@ -1,5 +1,5 @@
 use crate::models::ssh_server::{
-    SshAntigravitySyncResult, SshCodexSyncResult, SshServer,
+    SshAntigravitySyncResult, SshCodexSyncResult, SshServer, SshWorkbuddySyncResult,
 };
 use crate::modules::ssh_server::{self, SshServerList};
 
@@ -48,6 +48,21 @@ pub async fn sync_antigravity_account_to_ssh_server(
     account_id: String,
 ) -> Result<SshAntigravitySyncResult, String> {
     ssh_server::sync_antigravity_account_to_server_by_id(server_id, account_id).await
+}
+
+#[tauri::command]
+pub async fn sync_current_workbuddy_account_to_ssh_server(
+    server_id: Option<String>,
+) -> Result<SshWorkbuddySyncResult, String> {
+    ssh_server::sync_current_workbuddy_account_to_server(server_id).await
+}
+
+#[tauri::command]
+pub async fn sync_workbuddy_account_to_ssh_server(
+    server_id: String,
+    account_id: String,
+) -> Result<SshWorkbuddySyncResult, String> {
+    ssh_server::sync_workbuddy_account_to_server_by_id(server_id, account_id).await
 }
 
 #[tauri::command]

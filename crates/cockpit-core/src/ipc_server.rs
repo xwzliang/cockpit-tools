@@ -1139,6 +1139,11 @@ pub async fn dispatch_method(ctx: &IpcServerContext, req: &IpcRequest) -> IpcRes
         )
         .await
         .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
+        "ssh.sync_workbuddy" => ssh_server::sync_current_workbuddy_account_to_server(
+            req_opt_str(params, "server_id").map(ToString::to_string),
+        )
+        .await
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
         "ssh.refresh_codex" => ssh_server::refresh_synced_codex_credentials()
             .await
             .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
@@ -1148,6 +1153,9 @@ pub async fn dispatch_method(ctx: &IpcServerContext, req: &IpcRequest) -> IpcRes
                 .await
                 .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
         }
+        "ssh.refresh_workbuddy" => ssh_server::refresh_synced_workbuddy_credentials()
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
 
         // --- Backup ---
         "backup.cleanup" => backup_storage::cleanup_behavior_backups()

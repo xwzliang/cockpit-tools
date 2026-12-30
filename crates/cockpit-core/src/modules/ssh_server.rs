@@ -1,10 +1,12 @@
 use crate::models::codex::CodexAccount;
 use crate::models::ssh_server::{
-    AntigravitySshAccountMode, SshAntigravitySyncResult, SshAntigravitySyncStatus, SshAuthConfig, SshCodexSyncResult,
-    SshCodexSyncStatus, SshServer, SshServerStore,
+    AntigravitySshAccountMode, SshAntigravitySyncResult, SshAntigravitySyncStatus, SshAuthConfig,
+    SshCodexSyncResult, SshCodexSyncStatus, SshServer, SshServerStore, SshWorkbuddySyncResult,
+    SshWorkbuddySyncStatus,
 };
+use crate::models::workbuddy::WorkbuddyAccount;
 use crate::models::Account;
-use crate::modules::{account, atomic_write, codex_account, logger};
+use crate::modules::{account, atomic_write, codex_account, logger, workbuddy_account};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -32,6 +34,8 @@ static CODEX_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 pub struct SshServerList {
     pub selected_server_id: Option<String>,
     pub selected_antigravity_server_id: Option<String>,
+    #[serde(default)]
+    pub selected_workbuddy_server_id: Option<String>,
     pub servers: Vec<SshServer>,
 }
 
@@ -233,6 +237,9 @@ fn validate_server(server: &SshServer) -> Result<(), String> {
             ));
         }
     }
+    if contains_control_separator(&server.workbuddy_home) {
+        return Err("SSH server workbuddy_home contains unsupported characters".to_string());
+    }
     if server.host.starts_with('-') || server.host.chars().any(char::is_whitespace) {
         return Err("SSH host must be a hostname or SSH config alias".to_string());
     }
@@ -274,6 +281,7 @@ fn normalize_server(
     if server.antigravity_home.is_empty() {
         server.antigravity_home = default_antigravity_home();
     }
+    server.workbuddy_home = normalize_text(&server.workbuddy_home);
     if server.port == 0 {
         server.port = 22;
     }
@@ -290,6 +298,9 @@ fn normalize_server(
         }
         if server.last_antigravity_sync.is_none() {
             server.last_antigravity_sync = existing.last_antigravity_sync.clone();
+        }
+        if server.last_workbuddy_sync.is_none() {
+            server.last_workbuddy_sync = existing.last_workbuddy_sync.clone();
         }
     }
     if let Some(policy) = &server.antigravity_account_policy {
@@ -359,6 +370,7 @@ pub fn list_servers() -> Result<SshServerList, String> {
     Ok(SshServerList {
         selected_server_id: store.selected_server_id,
         selected_antigravity_server_id: store.selected_antigravity_server_id,
+        selected_workbuddy_server_id: store.selected_workbuddy_server_id,
         servers: store.servers,
     })
 }
@@ -383,6 +395,7 @@ pub fn delete_server(server_id: &str) -> Result<SshServerList, String> {
     let server_id = server_id.trim();
     store.servers.retain(|server| server.id != server_id);
     if store.selected_antigravity_server_id.as_deref() == Some(server_id) { store.selected_antigravity_server_id = None; }
+    if store.selected_workbuddy_server_id.as_deref() == Some(server_id) { store.selected_workbuddy_server_id = None; }
     if store.selected_server_id.as_deref() == Some(server_id) {
         store.selected_server_id = None;
     }
@@ -408,6 +421,7 @@ pub fn select_server(server_id: Option<String>, platform: Option<String>) -> Res
     match platform.as_deref().unwrap_or("codex") {
         "codex" => store.selected_server_id = selected,
         "antigravity" => store.selected_antigravity_server_id = selected,
+        "workbuddy" => store.selected_workbuddy_server_id = selected,
         other => return Err(format!("Unknown SSH platform: {}", other)),
     }
     save_store(&store)?;
@@ -2044,6 +2058,421 @@ pub async fn run_remote_antigravity_auto_switch() -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// WorkBuddy SSH remote sync
+// ---------------------------------------------------------------------------
+
+static WORKBUDDY_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Clone)]
+pub struct WorkbuddyAccountProjectionBundle {
+    pub account_id: String,
+    pub account_email: String,
+    pub session_json: String,
+    pub access_token: String,
+    pub bundle_hash: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn build_workbuddy_projection_bundle(
+    account: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccountProjectionBundle, String> {
+    if account.access_token.trim().is_empty() {
+        return Err("WorkBuddy account is missing access_token".to_string());
+    }
+    if account
+        .auth_raw
+        .as_ref()
+        .is_some_and(workbuddy_account::contains_encrypted_wrapper)
+        || account
+            .profile_raw
+            .as_ref()
+            .is_some_and(workbuddy_account::contains_encrypted_wrapper)
+    {
+        return Err(
+            "workbuddy_encrypted_account: account contains official encrypted fields that cannot be projected over SSH as plaintext"
+                .to_string(),
+        );
+    }
+
+    let mut session = workbuddy_account::build_default_client_auth_session(account);
+    if let Some(obj) = session.as_object_mut() {
+        for key in ["accessToken", "access_token", "token"] {
+            if obj.contains_key(key) {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(account.access_token.clone()),
+                );
+            }
+        }
+        if let Some(refresh_token) = account.refresh_token.as_deref() {
+            for key in ["refreshToken", "refresh_token"] {
+                if obj.contains_key(key) {
+                    obj.insert(
+                        key.to_string(),
+                        serde_json::Value::String(refresh_token.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    for key in ["account", "auth", "accounts", "allAccounts"] {
+        if session.get(key).is_none() {
+            return Err(format!(
+                "WorkBuddy projection session is missing required field: {}",
+                key
+            ));
+        }
+    }
+    let session_json = serde_json::to_string_pretty(&session)
+        .map_err(|e| format!("Failed to serialize WorkBuddy session JSON: {}", e))?;
+    let bundle_hash = sha256_hex(session_json.as_bytes());
+    Ok(WorkbuddyAccountProjectionBundle {
+        account_id: account.id.clone(),
+        account_email: account.email.clone(),
+        session_json,
+        access_token: account.access_token.clone(),
+        bundle_hash,
+    })
+}
+
+fn workbuddy_remote_sync_script() -> &'static str {
+    r#"import json, os, sys, shutil, tempfile, platform
+
+payload = json.loads(sys.stdin.read())
+workbuddy_home = (payload.get("workbuddy_home") or "").strip()
+session_json = payload["session_json"]
+expected_token = payload["access_token"]
+skip_if_encrypted = True
+
+def resolve_auth_dir():
+    if workbuddy_home:
+        expanded = os.path.expanduser(workbuddy_home)
+        if not os.path.isabs(expanded):
+            raise SystemExit("ssh_remote_workbuddy_invalid_home: must be absolute or start with ~")
+        return expanded
+    home = os.path.expanduser("~")
+    if platform.system() == "Darwin":
+        return os.path.join(home, "Library", "Application Support", "CodeBuddyExtension", "Data", "Public", "auth")
+    return os.path.join(home, ".local", "share", "CodeBuddyExtension", "Data", "Public", "auth")
+
+def contains_encrypted(value):
+    if isinstance(value, dict):
+        if "$wbEncrypted" in value:
+            return True
+        return any(contains_encrypted(v) for v in value.values())
+    if isinstance(value, list):
+        return any(contains_encrypted(v) for v in value)
+    return False
+
+auth_dir = resolve_auth_dir()
+os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+auth_file = os.path.join(auth_dir, "workbuddy-desktop.info")
+logout_marker = auth_file + ".logged-out"
+
+if os.path.exists(auth_file):
+    try:
+        with open(auth_file, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    except Exception as exc:
+        raise SystemExit(f"ssh_remote_workbuddy_invalid_existing_json: {exc}")
+    if skip_if_encrypted and contains_encrypted(existing):
+        raise SystemExit("ssh_remote_workbuddy_encrypted: remote workbuddy-desktop.info uses official encryption")
+    backup_file = auth_file + ".cockpit.bak"
+    shutil.copy2(auth_file, backup_file)
+    try:
+        os.chmod(backup_file, 0o600)
+    except OSError:
+        pass
+
+fd, tmp_path = tempfile.mkstemp(prefix=".workbuddy-auth-", dir=auth_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(session_json)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, auth_file)
+finally:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+
+if os.path.exists(logout_marker):
+    os.unlink(logout_marker)
+
+with open(auth_file, "r", encoding="utf-8") as f:
+    written = json.load(f)
+
+for required in ("account", "auth", "accounts", "allAccounts"):
+    if required not in written:
+        raise SystemExit(f"ssh_remote_workbuddy_verify_failed: missing {required}")
+if written.get("auth", {}).get("accessToken") != expected_token:
+    raise SystemExit("ssh_remote_workbuddy_verify_failed: accessToken mismatch")
+
+print(json.dumps({"ok": True, "auth_file": auth_file}))"#
+}
+
+fn result_from_workbuddy_status(
+    server: &SshServer,
+    status: SshWorkbuddySyncStatus,
+) -> SshWorkbuddySyncResult {
+    SshWorkbuddySyncResult {
+        server_id: server.id.clone(),
+        server_name: server.name.clone(),
+        account_id: status.account_id,
+        account_email: status.account_email,
+        bundle_hash: status.bundle_hash,
+        verified: status.verified,
+        error: status.error,
+        synced_at: status.synced_at,
+    }
+}
+
+fn persist_workbuddy_sync_status(
+    server_id: &str,
+    status: SshWorkbuddySyncStatus,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let mut store = load_store()?;
+    let index = store
+        .servers
+        .iter()
+        .position(|server| server.id == server_id)
+        .ok_or_else(|| format!("SSH server not found: {}", server_id))?;
+    store.servers[index].last_workbuddy_sync = Some(status.clone());
+    store.servers[index].updated_at = now_timestamp();
+    let server = store.servers[index].clone();
+    save_store(&store)?;
+    Ok(result_from_workbuddy_status(&server, status))
+}
+
+async fn upload_and_verify_workbuddy_bundle(
+    server: &SshServer,
+    bundle: &WorkbuddyAccountProjectionBundle,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "workbuddy_home": server.workbuddy_home,
+        "session_json": bundle.session_json,
+        "access_token": bundle.access_token,
+    });
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|e| format!("Failed to serialize WorkBuddy SSH payload: {}", e))?;
+    // Encode the script as base64 so it never consumes stdin (reserved for JSON payload)
+    // and survives remote shell joining without quoting bugs.
+    let encoded_script = STANDARD.encode(workbuddy_remote_sync_script());
+    let remote_cmd = format!(
+        "python3 -c \"import base64; exec(base64.b64decode('{}').decode())\"",
+        encoded_script
+    );
+    let output = run_ssh(server, SYNC_TIMEOUT_SECS, &[&remote_cmd], Some(payload_json)).await?;
+    let stdout = output.trim();
+    if stdout.is_empty() {
+        return Err("ssh_remote_workbuddy_verify_failed: empty remote response".to_string());
+    }
+    let last_line = stdout.lines().last().unwrap_or(stdout);
+    let parsed: serde_json::Value = serde_json::from_str(last_line).map_err(|e| {
+        format!(
+            "ssh_remote_workbuddy_verify_failed: invalid remote JSON ({}): {}",
+            e,
+            sanitize_error(last_line)
+        )
+    })?;
+    if parsed.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(format!(
+            "ssh_remote_workbuddy_verify_failed: unexpected response: {}",
+            sanitize_error(last_line)
+        ));
+    }
+    Ok(())
+}
+
+async fn sync_workbuddy_account_to_server(
+    server: SshServer,
+    account: &WorkbuddyAccount,
+) -> SshWorkbuddySyncResult {
+    let synced_at = now_timestamp();
+    let attempt = async {
+        validate_server(&server)?;
+        let bundle = build_workbuddy_projection_bundle(account)?;
+        upload_and_verify_workbuddy_bundle(&server, &bundle).await?;
+        Ok::<_, String>(bundle)
+    }
+    .await;
+
+    let status = match attempt {
+        Ok(bundle) => SshWorkbuddySyncStatus {
+            account_id: bundle.account_id,
+            account_email: bundle.account_email,
+            bundle_hash: bundle.bundle_hash,
+            synced_at,
+            verified: true,
+            error: None,
+        },
+        Err(error) => SshWorkbuddySyncStatus {
+            account_id: account.id.clone(),
+            account_email: account.email.clone(),
+            bundle_hash: String::new(),
+            synced_at,
+            verified: false,
+            error: Some(sanitize_error(error)),
+        },
+    };
+
+    match persist_workbuddy_sync_status(&server.id, status.clone()) {
+        Ok(result) => result,
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[WorkBuddy SSH] Failed to persist sync status: server_id={}, error={}",
+                server.id, error
+            ));
+            result_from_workbuddy_status(&server, status)
+        }
+    }
+}
+
+pub async fn sync_current_workbuddy_account_to_server(
+    server_id: Option<String>,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let _guard = WORKBUDDY_SYNC_LOCK.lock().await;
+    let store = load_store()?;
+    let server = if let Some(server_id) = server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        store
+            .servers
+            .iter()
+            .find(|server| server.id == server_id)
+            .cloned()
+            .ok_or_else(|| format!("SSH server not found: {}", server_id))?
+    } else {
+        store
+            .selected_workbuddy_server_id
+            .as_ref()
+            .and_then(|id| store.servers.iter().find(|s| &s.id == id))
+            .cloned()
+            .ok_or_else(|| "ssh_not_configured: no selected WorkBuddy SSH server".to_string())?
+    };
+    let accounts = workbuddy_account::list_accounts_checked()?;
+    let current_id = workbuddy_account::resolve_current_account_id(&accounts)
+        .or_else(|| {
+            crate::modules::provider_current_state::get_current_account_id("workbuddy")
+                .ok()
+                .flatten()
+        })
+        .ok_or_else(|| "No current WorkBuddy account".to_string())?;
+    let account = workbuddy_account::load_account(&current_id)
+        .ok_or_else(|| format!("WorkBuddy account not found: {}", current_id))?;
+    Ok(sync_workbuddy_account_to_server(server, &account).await)
+}
+
+pub async fn sync_workbuddy_account_to_server_by_id(
+    server_id: String,
+    account_id: String,
+) -> Result<SshWorkbuddySyncResult, String> {
+    let _guard = WORKBUDDY_SYNC_LOCK.lock().await;
+    let trimmed_server_id = server_id.trim();
+    if trimmed_server_id.is_empty() {
+        return Err("SSH server ID is required".to_string());
+    }
+    let trimmed_account_id = account_id.trim();
+    if trimmed_account_id.is_empty() {
+        return Err("Account ID is required".to_string());
+    }
+    let store = load_store()?;
+    let server = store
+        .servers
+        .iter()
+        .find(|server| server.id == trimmed_server_id)
+        .cloned()
+        .ok_or_else(|| format!("SSH server not found: {}", trimmed_server_id))?;
+    let account = workbuddy_account::load_account(trimmed_account_id)
+        .ok_or_else(|| format!("WorkBuddy account not found: {}", trimmed_account_id))?;
+    let result = sync_workbuddy_account_to_server(server, &account).await;
+    crate::host_runtime::emit("workbuddy:ssh-sync-result", &result);
+    Ok(result)
+}
+
+pub async fn sync_selected_server_after_workbuddy_switch(
+    account: &WorkbuddyAccount,
+) -> Option<SshWorkbuddySyncResult> {
+    let _guard = WORKBUDDY_SYNC_LOCK.lock().await;
+    let store = match load_store() {
+        Ok(store) => store,
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[WorkBuddy SSH] Failed to read SSH server config: {}",
+                error
+            ));
+            return None;
+        }
+    };
+    let server = store
+        .selected_workbuddy_server_id
+        .as_ref()
+        .and_then(|id| store.servers.iter().find(|s| &s.id == id))
+        .cloned()?;
+    if !server.sync_on_workbuddy_switch {
+        return None;
+    }
+    Some(sync_workbuddy_account_to_server(server, account).await)
+}
+
+pub async fn refresh_synced_workbuddy_credentials() -> Result<Vec<SshWorkbuddySyncResult>, String>
+{
+    let Ok(_guard) = WORKBUDDY_SYNC_LOCK.try_lock() else {
+        return Ok(Vec::new());
+    };
+    let store = load_store()?;
+    let mut results = Vec::new();
+    for server in store
+        .servers
+        .iter()
+        .filter(|server| server.sync_on_workbuddy_switch)
+    {
+        let Some(previous) = server
+            .last_workbuddy_sync
+            .as_ref()
+            .filter(|status| status.verified)
+        else {
+            continue;
+        };
+        let refreshed = match workbuddy_account::refresh_account_token(&previous.account_id).await {
+            Ok(account) => account,
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[WorkBuddy SSH] Renewing {} failed: {}",
+                    previous.account_id,
+                    sanitize_error(error)
+                ));
+                continue;
+            }
+        };
+        let bundle = match build_workbuddy_projection_bundle(&refreshed) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[WorkBuddy SSH] Building bundle for {} failed: {}",
+                    previous.account_id,
+                    sanitize_error(error)
+                ));
+                continue;
+            }
+        };
+        if bundle.bundle_hash == previous.bundle_hash {
+            continue;
+        }
+        results.push(sync_workbuddy_account_to_server(server.clone(), &refreshed).await);
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,14 +2513,17 @@ mod tests {
             username: "alice".to_string(),
             codex_home: "~/.codex".to_string(),
             antigravity_home: "~/.gemini".to_string(),
+            workbuddy_home: String::new(),
             auth: SshAuthConfig::Agent,
             sync_on_codex_switch: true,
             sync_on_antigravity_switch: false,
+            sync_on_workbuddy_switch: false,
             antigravity_account_policy: None,
             created_at: 1,
             updated_at: 1,
             last_sync: None,
             last_antigravity_sync: None,
+            last_workbuddy_sync: None,
         }
     }
 
@@ -2782,19 +3214,23 @@ printf '{"quota":{"remaining":0}}\n'
             username: "ubuntu".to_string(),
             codex_home: "~/.codex".to_string(),
             antigravity_home: "~/.gemini".to_string(),
+            workbuddy_home: String::new(),
             auth: SshAuthConfig::Agent,
             sync_on_codex_switch: true,
             sync_on_antigravity_switch: false,
+            sync_on_workbuddy_switch: false,
             antigravity_account_policy: None,
             created_at: now,
             updated_at: now,
             last_sync: None,
             last_antigravity_sync: None,
+            last_workbuddy_sync: None,
         };
         let store = SshServerStore {
             version: STORE_VERSION.to_string(),
             selected_server_id: Some(server.id.clone()),
             selected_antigravity_server_id: None,
+            selected_workbuddy_server_id: None,
             servers: vec![server.clone()],
         };
         save_store(&store).expect("write live SSH server store");
@@ -2881,5 +3317,135 @@ printf '{"quota":{"remaining":0}}\n'
         );
         assert_eq!(result.account_id, current.id);
         assert_eq!(result.account_email, current.email);
+    }
+
+    fn test_workbuddy_account(auth_raw: Option<serde_json::Value>) -> WorkbuddyAccount {
+        WorkbuddyAccount {
+            id: "workbuddy_test_1".to_string(),
+            email: "alice@example.test".to_string(),
+            uid: Some("uid-123".to_string()),
+            nickname: Some("Alice".to_string()),
+            enterprise_id: None,
+            enterprise_name: None,
+            access_token: "wb-access-token".to_string(),
+            refresh_token: Some("wb-refresh-token".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_at: Some(4_102_444_800_000),
+            domain: Some("www.workbuddy.cn".to_string()),
+            plan_type: None,
+            dosage_notify_code: None,
+            dosage_notify_zh: None,
+            dosage_notify_en: None,
+            payment_type: None,
+            quota_raw: None,
+            auth_raw,
+            profile_raw: None,
+            usage_raw: None,
+            status: None,
+            status_reason: None,
+            quota_query_last_error: None,
+            quota_query_last_error_at: None,
+            usage_updated_at: None,
+            tags: None,
+            created_at: 1,
+            last_used: 1,
+            last_checkin_time: None,
+            checkin_streak: None,
+            checkin_rewards: None,
+            web_session_enabled: None,
+        }
+    }
+
+    #[test]
+    fn workbuddy_bundle_builds_official_fields_and_syncs_root_tokens() {
+        let account = test_workbuddy_account(Some(serde_json::json!({
+            "accessToken": "stale-root",
+            "refreshToken": "stale-refresh",
+            "auth": { "accessToken": "stale-nested" }
+        })));
+        let bundle = build_workbuddy_projection_bundle(&account).expect("build bundle");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&bundle.session_json).expect("parse session json");
+        for key in ["account", "auth", "accounts", "allAccounts"] {
+            assert!(parsed.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(parsed["auth"]["accessToken"], "wb-access-token");
+        assert_eq!(parsed["accessToken"], "wb-access-token");
+        assert_eq!(parsed["refreshToken"], "wb-refresh-token");
+        assert_eq!(bundle.bundle_hash.len(), 64);
+    }
+
+    #[test]
+    fn workbuddy_bundle_rejects_encrypted_account_projection() {
+        let account = test_workbuddy_account(Some(serde_json::json!({
+            "auth": { "accessToken": { "$wbEncrypted": 1, "envelope": "abc" } }
+        })));
+        let err = build_workbuddy_projection_bundle(&account).unwrap_err();
+        assert!(err.contains("workbuddy_encrypted_account"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn workbuddy_remote_sync_script_writes_backs_up_clears_logout_and_refuses_encrypted() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cockpit-wb-ssh-script-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let script_body = workbuddy_remote_sync_script();
+        let account = test_workbuddy_account(None);
+        let bundle = build_workbuddy_projection_bundle(&account).expect("build bundle");
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "workbuddy_home": temp_dir.to_string_lossy(),
+            "session_json": bundle.session_json,
+            "access_token": bundle.access_token,
+        }))
+        .unwrap();
+
+        let run_script = || {
+            use std::io::Write;
+            let mut child = std::process::Command::new("python3")
+                .args(["-c", script_body])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn python3");
+            child.stdin.as_mut().unwrap().write_all(&payload).unwrap();
+            child.wait_with_output().expect("wait python3")
+        };
+
+        // 1. Fresh write clears stale logout marker and verifies accessToken.
+        let logout_marker = temp_dir.join("workbuddy-desktop.info.logged-out");
+        std::fs::write(&logout_marker, b"1").unwrap();
+        let out = run_script();
+        assert!(out.status.success(), "fresh write failed: {:?}", out);
+        assert!(!logout_marker.exists(), "logout marker should be removed");
+        let auth_file = temp_dir.join("workbuddy-desktop.info");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&auth_file).unwrap()).unwrap();
+        assert_eq!(written["auth"]["accessToken"], "wb-access-token");
+
+        // 2. Overwrite creates backup.
+        let out = run_script();
+        assert!(out.status.success(), "overwrite failed: {:?}", out);
+        assert!(temp_dir.join("workbuddy-desktop.info.cockpit.bak").is_file());
+
+        // 3. Encrypted remote file is refused without overwriting.
+        std::fs::write(
+            &auth_file,
+            r#"{"auth":{"accessToken":{"$wbEncrypted":1,"envelope":"xyz"}}}"#,
+        )
+        .unwrap();
+        let out = run_script();
+        assert!(!out.status.success(), "encrypted remote file must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("ssh_remote_workbuddy_encrypted"),
+            "unexpected stderr: {stderr}"
+        );
+        let untouched = std::fs::read_to_string(&auth_file).unwrap();
+        assert!(untouched.contains("$wbEncrypted"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
