@@ -751,6 +751,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                     &json!({ "dry_run": true, "platform": pid.as_str(), "account_id": acc.id }),
                 );
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "account.switch",
+                json!({ "platform": pid.as_str(), "account_id": acc.id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("account.switch", &val);
+            }
             let res = switch_account(pid, &acc.id).await.map_err(CliError::general)?;
             ctx.emit_ok("account.switch", &res)
         }
@@ -779,6 +788,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                 return Ok(());
             }
             if !ctx.dry_run {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "account.delete",
+                    json!({ "platform": pid.as_str(), "ids": ids }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("account.delete", &val);
+                }
                 delete_ids(pid, &ids).map_err(CliError::general)?;
             }
             ctx.emit_ok(
@@ -794,6 +812,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
         } => {
             let pid = PlatformId::from_str(&platform).map_err(CliError::invalid_args)?;
             if all || (selector.is_none() && !current) {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "account.refresh",
+                    json!({ "platform": pid.as_str() }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("account.refresh", &val);
+                }
                 let res = refresh_all(pid).await.map_err(CliError::network)?;
                 return ctx.emit_ok("account.refresh", &res);
             }
@@ -805,6 +832,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                 selector.as_deref().unwrap_or("current")
             };
             let acc = resolve_selector(&accounts, cur.as_deref(), sel)?;
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "account.refresh",
+                json!({ "platform": pid.as_str(), "account_id": acc.id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("account.refresh", &val);
+            }
             let res = refresh_one(pid, &acc.id).await.map_err(CliError::network)?;
             ctx.emit_ok("account.refresh", &res)
         }
@@ -825,6 +861,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                     "account.import_json",
                     &json!({ "dry_run": true, "platform": pid.as_str(), "bytes": raw.len() }),
                 );
+            }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "account.import_json",
+                json!({ "platform": pid.as_str(), "content": raw }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("account.import_json", &val);
             }
             let res = import_json(pid, &raw).await.map_err(CliError::general)?;
             ctx.emit_ok("account.import_json", &res)
@@ -890,6 +935,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
             }
             if set.is_some() || add.is_some() || remove.is_some() {
                 if !ctx.dry_run {
+                    if let Some(val) = crate::ipc_client::maybe_forward(
+                        ctx,
+                        "account.tags",
+                        json!({ "platform": pid.as_str(), "account_id": acc.id, "tags": tags }),
+                    )
+                    .await?
+                    {
+                        return ctx.emit_ok("account.tags", &val);
+                    }
                     set_tags(pid, &acc.id, tags.clone()).map_err(CliError::general)?;
                 }
             }
@@ -1012,6 +1066,15 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                     "account.sync",
                     &json!({ "dry_run": true, "from": src.as_str(), "to": dst.as_str() }),
                 );
+            }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "account.sync",
+                json!({ "from": src.as_str(), "to": dst.as_str() }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("account.sync", &val);
             }
             let synced = match (src, dst) {
                 (PlatformId::CodebuddyCn, PlatformId::Workbuddy) => {

@@ -544,11 +544,19 @@ pub async fn run_with_exit_code() -> i32 {
         profile: cli.profile,
     };
 
-    cockpit_core::host_runtime::init_host_runtime(Arc::new(cli_host::CliHostRuntime::new(
-        ctx.effective_format() == OutputFormat::Jsonl,
-        !ctx.is_interactive(),
-        ctx.verbose,
-    )));
+    let is_daemon_run = matches!(
+        cli.command,
+        Some(Commands::Daemon {
+            action: commands::daemon::DaemonCmd::Run { .. }
+        })
+    );
+    if !is_daemon_run {
+        cockpit_core::host_runtime::init_host_runtime(Arc::new(cli_host::CliHostRuntime::new(
+            ctx.effective_format() == OutputFormat::Jsonl,
+            !ctx.is_interactive(),
+            ctx.verbose,
+        )));
+    }
 
     let (cmd_name, result) = dispatch(&ctx, cli.command).await;
     match result {
@@ -564,10 +572,12 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
     match command {
         Some(Commands::Status { compact }) => ("status", commands::status::run(ctx, compact)),
         Some(Commands::Account { action }) => ("account", commands::account::run(ctx, action).await),
-        Some(Commands::Instance { action }) => ("instance", commands::instance::run(ctx, action)),
+        Some(Commands::Instance { action }) => {
+            ("instance", commands::instance::run(ctx, action).await)
+        }
         Some(Commands::Daemon { action }) => ("daemon", commands::daemon::run(ctx, action).await),
         Some(Commands::Ssh { action }) => ("ssh", commands::ssh::run(ctx, action).await),
-        Some(Commands::Group { action }) => ("group", commands::group::run(ctx, action)),
+        Some(Commands::Group { action }) => ("group", commands::group::run(ctx, action).await),
         Some(Commands::Backup { action }) => ("backup", commands::backup::run(ctx, action).await),
         Some(Commands::LocalAccess { action }) => (
             "local-access",
@@ -584,12 +594,14 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
             "pelican",
             commands::codex_suite::run_pelican(ctx, action).await,
         ),
-        Some(Commands::Session { action }) => {
-            ("session", commands::codex_suite::run_session(ctx, action))
-        }
-        Some(Commands::Wakeup { action }) => {
-            ("wakeup", commands::codex_suite::run_wakeup(ctx, action))
-        }
+        Some(Commands::Session { action }) => (
+            "session",
+            commands::codex_suite::run_session(ctx, action).await,
+        ),
+        Some(Commands::Wakeup { action }) => (
+            "wakeup",
+            commands::codex_suite::run_wakeup(ctx, action).await,
+        ),
         Some(Commands::Mfa { action }) => ("mfa", commands::mfa::run(ctx, action)),
         Some(Commands::Relay { action }) => ("relay", commands::extras::run_relay(ctx, action)),
         Some(Commands::Update { action }) => ("update", commands::extras::run_update(ctx, action)),
@@ -603,7 +615,7 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
         Some(Commands::Import { action }) => {
             ("import", commands::extras::run_import(ctx, action).await)
         }
-        Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action)),
+        Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action).await),
         Some(Commands::Logs { action }) => ("logs", commands::logs::run(ctx, action)),
         Some(Commands::System { action }) => ("system", commands::system::run(ctx, action)),
         Some(Commands::Manual { section, search }) => (

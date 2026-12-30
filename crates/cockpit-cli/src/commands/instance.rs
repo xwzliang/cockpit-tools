@@ -116,7 +116,7 @@ fn defaults(p: InstancePlatformId) -> Result<DefaultInstanceSettings, String> {
     Ok(load_store(p)?.default_settings)
 }
 
-pub fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
+pub async fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
     match cmd {
         InstanceCmd::Defaults { platform } => {
             let pid = InstancePlatformId::from_str(&platform).map_err(CliError::invalid_args)?;
@@ -187,6 +187,15 @@ pub fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
                     &json!({ "dry_run": true, "platform": pid.as_str(), "instance": profile }),
                 );
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "instance.create",
+                json!({ "platform": pid.as_str(), "profile": profile }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("instance.create", &val);
+            }
             store.instances.push(profile.clone());
             save_store(pid, &store).map_err(CliError::general)?;
             ctx.emit_ok("instance.create", &profile)
@@ -225,6 +234,23 @@ pub fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
             }
             let updated = inst.clone();
             if !ctx.dry_run {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "instance.update",
+                    json!({
+                        "platform": pid.as_str(),
+                        "selector": selector,
+                        "name": updated.name,
+                        "extra_args": updated.extra_args,
+                        "bind": updated.bind_account_id,
+                        "unbind": unbind,
+                        "working_dir": updated.working_dir,
+                    }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("instance.update", &val);
+                }
                 save_store(pid, &store).map_err(CliError::general)?;
             }
             ctx.emit_ok("instance.update", &updated)
@@ -251,6 +277,15 @@ pub fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
                 return Ok(());
             }
             if !ctx.dry_run {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "instance.delete",
+                    json!({ "platform": pid.as_str(), "selector": removed.id }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("instance.delete", &val);
+                }
                 store.instances.remove(idx);
                 save_store(pid, &store).map_err(CliError::general)?;
             }
@@ -267,6 +302,15 @@ pub fn run(ctx: &CliContext, cmd: InstanceCmd) -> Result<(), CliError> {
                 inst.last_pid = None;
             }
             if !ctx.dry_run {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "instance.clear_pids",
+                    json!({ "platform": pid.as_str() }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("instance.clear_pids", &val);
+                }
                 save_store(pid, &store).map_err(CliError::general)?;
             }
             ctx.emit_ok("instance.clear_pids", &json!({ "platform": pid.as_str() }))

@@ -161,12 +161,22 @@ pub async fn run_announce(ctx: &CliContext, cmd: AnnounceCmd) -> Result<(), CliE
             ctx.emit_ok("announce.list", &state)
         }
         AnnounceCmd::Read { id } => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "announce.read", json!({ "id": id })).await?
+            {
+                return ctx.emit_ok("announce.read", &val);
+            }
             announcement::mark_announcement_as_read(&id)
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("announce.read", &json!({ "id": id, "read": true }))
         }
         AnnounceCmd::ReadAll => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "announce.read_all", json!({})).await?
+            {
+                return ctx.emit_ok("announce.read_all", &val);
+            }
             announcement::mark_all_announcements_as_read()
                 .await
                 .map_err(CliError::general)?;
@@ -185,6 +195,13 @@ pub async fn run_announce(ctx: &CliContext, cmd: AnnounceCmd) -> Result<(), CliE
 }
 
 pub async fn run_remote_config(ctx: &CliContext, cmd: RemoteConfigCmd) -> Result<(), CliError> {
+    if matches!(cmd, RemoteConfigCmd::Refresh) {
+        if let Some(val) =
+            crate::ipc_client::maybe_forward(ctx, "remote_config.refresh", json!({})).await?
+        {
+            return ctx.emit_ok("remote_config", &val);
+        }
+    }
     let state = match cmd {
         RemoteConfigCmd::Show => remote_config::get_remote_config_state().await,
         RemoteConfigCmd::Refresh => remote_config::force_refresh_remote_config_state().await,

@@ -86,6 +86,15 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
             server_id,
             platform,
         } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.select",
+                json!({ "server_id": server_id, "platform": platform }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.select", &val);
+            }
             let list = ssh_server::select_server(server_id, platform).map_err(CliError::general)?;
             ctx.emit_ok("ssh.select", &list)
         }
@@ -114,6 +123,15 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
             if ctx.dry_run {
                 return ctx.emit_ok("ssh.upsert_json", &json!({ "dry_run": true, "server": server }));
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.upsert",
+                json!({ "server": server }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.upsert_json", &val);
+            }
             let list = ssh_server::upsert_server(server).map_err(CliError::general)?;
             ctx.emit_ok("ssh.upsert_json", &list)
         }
@@ -121,28 +139,69 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
             if !ctx.dry_run && !ctx.confirm(&format!("Delete SSH server `{server_id}`?"))? {
                 return Ok(());
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.delete",
+                json!({ "server_id": server_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.delete", &val);
+            }
             let list = ssh_server::delete_server(&server_id).map_err(CliError::general)?;
             ctx.emit_ok("ssh.delete", &list)
         }
         SshCmd::SyncCodex { server_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.sync_codex",
+                json!({ "server_id": server_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.sync_codex", &val);
+            }
             let res = ssh_server::sync_current_account_to_server(Some(server_id))
                 .await
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.sync_codex", &res)
         }
         SshCmd::SyncAntigravity { server_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.sync_antigravity",
+                json!({ "server_id": server_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.sync_antigravity", &val);
+            }
             let res = ssh_server::sync_current_antigravity_account_to_server(Some(server_id))
                 .await
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.sync_antigravity", &res)
         }
         SshCmd::RefreshCodex => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "ssh.refresh_codex", json!({})).await?
+            {
+                return ctx.emit_ok("ssh.refresh_codex", &val);
+            }
             let res = ssh_server::refresh_synced_codex_credentials()
                 .await
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.refresh_codex", &res)
         }
         SshCmd::RefreshAntigravity { lead_seconds } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "ssh.refresh_antigravity",
+                json!({ "lead_seconds": lead_seconds }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("ssh.refresh_antigravity", &val);
+            }
             let res = ssh_server::refresh_synced_antigravity_credentials(lead_seconds)
                 .await
                 .map_err(CliError::network)?;

@@ -14,7 +14,7 @@ pub enum GroupCmd {
     Path,
 }
 
-pub fn run(ctx: &CliContext, cmd: GroupCmd) -> Result<(), CliError> {
+pub async fn run(ctx: &CliContext, cmd: GroupCmd) -> Result<(), CliError> {
     match cmd {
         GroupCmd::Show => {
             let settings = group_settings::load_group_settings();
@@ -35,6 +35,15 @@ pub fn run(ctx: &CliContext, cmd: GroupCmd) -> Result<(), CliError> {
                 serde_json::from_str(&raw).map_err(|e| CliError::invalid_args(e.to_string()))?;
             if ctx.dry_run {
                 return ctx.emit_ok("group.set_json", &json!({ "dry_run": true, "settings": settings }));
+            }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "group.set",
+                json!({ "settings": settings }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("group.set_json", &val);
             }
             group_settings::update_group_settings(settings.clone()).map_err(CliError::general)?;
             ctx.emit_ok("group.set_json", &settings)

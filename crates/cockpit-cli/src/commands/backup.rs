@@ -56,6 +56,11 @@ pub async fn run(ctx: &CliContext, cmd: BackupCmd) -> Result<(), CliError> {
             if ctx.dry_run {
                 return ctx.emit_ok("backup.cleanup", &json!({ "dry_run": true }));
             }
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "backup.cleanup", json!({})).await?
+            {
+                return ctx.emit_ok("backup.cleanup", &val);
+            }
             let res = backup_storage::cleanup_behavior_backups().map_err(CliError::general)?;
             ctx.emit_ok("backup.cleanup", &res)
         }
@@ -65,6 +70,15 @@ pub async fn run(ctx: &CliContext, cmd: BackupCmd) -> Result<(), CliError> {
                     "backup.prune",
                     &json!({ "dry_run": true, "source": source, "scope": scope }),
                 );
+            }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "backup.prune",
+                json!({ "source": source, "scope": scope }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("backup.prune", &val);
             }
             let res =
                 backup_storage::prune_behavior_backups(&source, &scope).map_err(CliError::general)?;

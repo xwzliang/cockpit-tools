@@ -19,6 +19,7 @@ use tracing::info;
 
 /// 全局 AppHandle 存储
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static GUI_IPC_HANDLE: OnceLock<cockpit_core::ipc_server::IpcServerHandle> = OnceLock::new();
 
 #[tauri::command]
 fn get_pending_auto_restores() -> Vec<modules::auto_restore_countdown::PendingAutoRestore> {
@@ -391,6 +392,29 @@ pub fn run() {
             ));
             #[cfg(target_os = "macos")]
             host_runtime::register_macos_desktop_resume_hooks();
+            // Expose local JSON-RPC 2.0 IPC endpoint (`gui.sock`) so CLI commands
+            // forward mutating runtime operations into the running GUI process.
+            if let Ok(data_dir) = modules::config::get_data_dir() {
+                let gui_sock = cockpit_core::ipc::gui_ipc_socket_path(&data_dir);
+                let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+                let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+                match cockpit_core::ipc_server::start_unix_server(
+                    data_dir,
+                    gui_sock.clone(),
+                    "gui",
+                    vec!["ipc", "gui"],
+                    events_tx,
+                    shutdown,
+                ) {
+                    Ok(handle) => {
+                        let _ = GUI_IPC_HANDLE.set(handle);
+                        logger::log_info(&format!("[IPC] GUI socket ready: {}", gui_sock.display()));
+                    }
+                    Err(err) => {
+                        logger::log_warn(&format!("[IPC] Failed to start GUI socket: {}", err));
+                    }
+                }
+            }
             modules::renderer_recovery::start(app.handle());
 
             if let Err(err) = modules::app_lifecycle::install_system_shutdown_listener() {
@@ -1607,6 +1631,9 @@ pub fn run() {
                     let first_shutdown = modules::app_lifecycle::begin_shutdown();
                     if first_shutdown {
                         commands::codex_instance::restore_mixed_model_profiles_for_app_exit();
+                        if let Some(handle) = GUI_IPC_HANDLE.get() {
+                            handle.stop();
+                        }
                     }
                     modules::codex_app_injection::stop_all();
                     tauri::async_runtime::spawn(async {

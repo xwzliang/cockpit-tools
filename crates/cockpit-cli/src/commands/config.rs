@@ -185,7 +185,7 @@ fn format_display_value(val: &Value, secret: bool, reveal: bool) -> String {
     }
 }
 
-pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
+pub async fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
     match cmd {
         ConfigCmd::List { section, modified } => {
             let cfg = config_registry::load_config()?;
@@ -282,7 +282,16 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                     }),
                 );
             }
-            config_registry::set_field(spec, parsed.clone())?;
+            if crate::ipc_client::maybe_forward(
+                ctx,
+                "config.set",
+                json!({ "field": spec.field, "value": parsed }),
+            )
+            .await?
+            .is_none()
+            {
+                config_registry::set_field(spec, parsed.clone())?;
+            }
             ctx.emit_ok(
                 "config.set",
                 &json!({
@@ -311,7 +320,16 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                     &json!({ "dry_run": true, "key": spec.key, "value": cleared }),
                 );
             }
-            config_registry::set_field(spec, cleared.clone())?;
+            if crate::ipc_client::maybe_forward(
+                ctx,
+                "config.set",
+                json!({ "field": spec.field, "value": cleared }),
+            )
+            .await?
+            .is_none()
+            {
+                config_registry::set_field(spec, cleared.clone())?;
+            }
             ctx.emit_ok("config.unset", &json!({ "key": spec.key, "value": cleared }))
         }
         ConfigCmd::Reset { key, all } => {
@@ -320,7 +338,16 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                     return Ok(());
                 }
                 if !ctx.dry_run {
-                    config_registry::reset_all()?;
+                    if crate::ipc_client::maybe_forward(
+                        ctx,
+                        "config.reset",
+                        json!({ "all": true }),
+                    )
+                    .await?
+                    .is_none()
+                    {
+                        config_registry::reset_all()?;
+                    }
                 }
                 return ctx.emit_ok(
                     "config.reset",
@@ -334,20 +361,32 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                 .ok_or_else(|| CliError::not_found(format!("Unknown config key `{key}`")))?;
             let def = config_registry::default_value(spec)?;
             if !ctx.dry_run {
-                config_registry::reset_field(spec)?;
+                if crate::ipc_client::maybe_forward(
+                    ctx,
+                    "config.reset",
+                    json!({ "field": spec.field }),
+                )
+                .await?
+                .is_none()
+                {
+                    config_registry::reset_field(spec)?;
+                }
             }
             ctx.emit_ok(
                 "config.reset",
                 &json!({ "key": spec.key, "value": def, "dry_run": ctx.dry_run }),
             )
         }
-        ConfigCmd::Diff => run(
-            ctx,
-            ConfigCmd::List {
-                section: None,
-                modified: true,
-            },
-        ),
+        ConfigCmd::Diff => {
+            Box::pin(run(
+                ctx,
+                ConfigCmd::List {
+                    section: None,
+                    modified: true,
+                },
+            ))
+            .await
+        }
         ConfigCmd::Edit => {
             let path = core_config::get_user_config_path().map_err(CliError::general)?;
             let editor = std::env::var("VISUAL")
@@ -475,17 +514,20 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
             }
         },
         ConfigCmd::Refresh { action } => match action {
-            RefreshCmd::Get => run(
-                ctx,
-                ConfigCmd::List {
-                    section: Some("refresh".to_string()),
-                    modified: false,
-                },
-            ),
+            RefreshCmd::Get => {
+                Box::pin(run(
+                    ctx,
+                    ConfigCmd::List {
+                        section: Some("refresh".to_string()),
+                        modified: false,
+                    },
+                ))
+                .await
+            }
             RefreshCmd::Set { platform, minutes } => {
                 let norm = platform.trim().to_ascii_lowercase().replace('-', "_");
                 let key = format!("refresh.{norm}");
-                run(
+                Box::pin(run(
                     ctx,
                     ConfigCmd::Set {
                         key,
@@ -493,7 +535,8 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                         stdin: false,
                         value_env: None,
                     },
-                )
+                ))
+                .await
             }
         },
         ConfigCmd::TrayLayout { action } => match action {
@@ -573,16 +616,19 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
             ctx.emit_ok("config.terminals", &found)
         }
         ConfigCmd::Paths { action } => match action {
-            PathsCmd::List => run(
-                ctx,
-                ConfigCmd::List {
-                    section: Some("paths".to_string()),
-                    modified: false,
-                },
-            ),
+            PathsCmd::List => {
+                Box::pin(run(
+                    ctx,
+                    ConfigCmd::List {
+                        section: Some("paths".to_string()),
+                        modified: false,
+                    },
+                ))
+                .await
+            }
             PathsCmd::Set { platform, path } => {
                 let norm = platform.trim().to_ascii_lowercase().replace('-', "_");
-                run(
+                Box::pin(run(
                     ctx,
                     ConfigCmd::Set {
                         key: format!("paths.{norm}"),
@@ -590,11 +636,12 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                         stdin: false,
                         value_env: None,
                     },
-                )
+                ))
+                .await
             }
             PathsCmd::SetScanRoots { platform, roots } => {
                 let norm = platform.trim().to_ascii_lowercase().replace('-', "_");
-                run(
+                Box::pin(run(
                     ctx,
                     ConfigCmd::Set {
                         key: format!("paths.{norm}.scan_roots"),
@@ -602,7 +649,8 @@ pub fn run(ctx: &CliContext, cmd: ConfigCmd) -> Result<(), CliError> {
                         stdin: false,
                         value_env: None,
                     },
-                )
+                ))
+                .await
             }
         },
         ConfigCmd::AntigravityVersion => {

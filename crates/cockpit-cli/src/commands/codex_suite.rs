@@ -135,18 +135,37 @@ pub async fn run_local_access(ctx: &CliContext, cmd: LocalAccessCmd) -> Result<(
             ctx.emit_ok("local_access.state", &state)
         }
         LocalAccessCmd::Restart => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "local_access.restart", json!({})).await?
+            {
+                return ctx.emit_ok("local_access.restart", &val);
+            }
             let state = codex_local_access::restart_local_access_sidecar()
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.restart", &state)
         }
         LocalAccessCmd::RotateKey => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "local_access.rotate_key", json!({})).await?
+            {
+                return ctx.emit_ok("local_access.rotate_key", &val);
+            }
             let state = codex_local_access::rotate_local_access_api_key()
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.rotate_key", &state)
         }
         LocalAccessCmd::RotateNamedKey { key_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "local_access.rotate_named_key",
+                json!({ "key_id": key_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("local_access.rotate_named_key", &val);
+            }
             let state = codex_local_access::rotate_local_access_named_api_key(key_id)
                 .await
                 .map_err(CliError::general)?;
@@ -156,24 +175,52 @@ pub async fn run_local_access(ctx: &CliContext, cmd: LocalAccessCmd) -> Result<(
             if !ctx.dry_run && !ctx.confirm(&format!("Delete local-access API key `{key_id}`?"))? {
                 return Ok(());
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "local_access.delete_key",
+                json!({ "key_id": key_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("local_access.delete_key", &val);
+            }
             let state = codex_local_access::delete_local_access_api_key(key_id)
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.delete_key", &state)
         }
         LocalAccessCmd::ClearStats => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "local_access.clear_stats", json!({})).await?
+            {
+                return ctx.emit_ok("local_access.clear_stats", &val);
+            }
             let state = codex_local_access::clear_local_access_stats()
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.clear_stats", &state)
         }
         LocalAccessCmd::Reprice => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "local_access.reprice", json!({})).await?
+            {
+                return ctx.emit_ok("local_access.reprice", &val);
+            }
             let state = codex_local_access::reprice_local_access_request_logs()
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.reprice", &state)
         }
         LocalAccessCmd::SetMode { mode } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "local_access.set_mode",
+                json!({ "mode": mode }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("local_access.set_mode", &val);
+            }
             use cockpit_core::models::codex_local_access::CodexLocalAccessGatewayMode;
             let parsed = match mode.trim().to_ascii_lowercase().as_str() {
                 "legacy" => CodexLocalAccessGatewayMode::Legacy,
@@ -190,12 +237,30 @@ pub async fn run_local_access(ctx: &CliContext, cmd: LocalAccessCmd) -> Result<(
             ctx.emit_ok("local_access.set_mode", &state)
         }
         LocalAccessCmd::SetDebugLogs { enabled } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "local_access.set_debug_logs",
+                json!({ "enabled": enabled }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("local_access.set_debug_logs", &val);
+            }
             let state = codex_local_access::update_local_access_debug_logs(enabled)
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("local_access.set_debug_logs", &state)
         }
         LocalAccessCmd::RemoveAccount { account_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "local_access.remove_account",
+                json!({ "account_id": account_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("local_access.remove_account", &val);
+            }
             let state = codex_local_access::remove_local_access_account(&account_id)
                 .await
                 .map_err(CliError::general)?;
@@ -215,6 +280,15 @@ pub async fn run_queue(ctx: &CliContext, cmd: QueueCmd) -> Result<(), CliError> 
             ctx.emit_ok("queue.list", &tasks)
         }
         QueueCmd::Retry { task_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "queue.retry",
+                json!({ "task_id": task_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("queue.retry", &val);
+            }
             codex_task_queue::retry_task(&task_id).map_err(CliError::general)?;
             ctx.emit_ok("queue.retry", &json!({ "task_id": task_id, "retried": true }))
         }
@@ -222,14 +296,33 @@ pub async fn run_queue(ctx: &CliContext, cmd: QueueCmd) -> Result<(), CliError> 
             if !ctx.dry_run && !ctx.confirm(&format!("Delete queued task `{task_id}`?"))? {
                 return Ok(());
             }
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "queue.delete",
+                json!({ "task_id": task_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("queue.delete", &val);
+            }
             codex_task_queue::delete_task(&task_id).map_err(CliError::general)?;
             ctx.emit_ok("queue.delete", &json!({ "task_id": task_id, "deleted": true }))
         }
         QueueCmd::ClearCompleted => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "queue.clear_completed", json!({})).await?
+            {
+                return ctx.emit_ok("queue.clear_completed", &val);
+            }
             codex_task_queue::clear_completed_tasks().map_err(CliError::general)?;
             ctx.emit_ok("queue.clear_completed", &json!({ "cleared": true }))
         }
         QueueCmd::Step => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "queue.step", json!({})).await?
+            {
+                return ctx.emit_ok("queue.step", &val);
+            }
             codex_task_queue::run_queue_dispatcher_step()
                 .await
                 .map_err(CliError::general)?;
@@ -249,10 +342,25 @@ pub async fn run_auto_resume(ctx: &CliContext, cmd: AutoResumeCmd) -> Result<(),
             ctx.emit_ok("auto_resume.history", &records)
         }
         AutoResumeCmd::ClearHistory => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "auto_resume.clear_history", json!({}))
+                    .await?
+            {
+                return ctx.emit_ok("auto_resume.clear_history", &val);
+            }
             codex_auto_resume::clear_resumed_task_records().map_err(CliError::general)?;
             ctx.emit_ok("auto_resume.clear_history", &json!({ "cleared": true }))
         }
         AutoResumeCmd::Exclude { task_id, remove } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "auto_resume.exclude",
+                json!({ "task_id": task_id, "excluded": !remove }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("auto_resume.exclude", &val);
+            }
             codex_auto_resume::set_task_excluded(&task_id, !remove).map_err(CliError::general)?;
             ctx.emit_ok(
                 "auto_resume.exclude",
@@ -292,18 +400,47 @@ pub async fn run_pelican(ctx: &CliContext, cmd: PelicanCmd) -> Result<(), CliErr
             ctx.emit_ok("pelican.show", &batch)
         }
         PelicanCmd::Cancel { batch_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "pelican.cancel",
+                json!({ "batch_id": batch_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("pelican.cancel", &val);
+            }
             let batch = codex_pelican::cancel(batch_id)
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("pelican.cancel", &batch)
         }
         PelicanCmd::Delete { batch_id } => {
+            if let Some(val) = crate::ipc_client::maybe_forward(
+                ctx,
+                "pelican.delete",
+                json!({ "batch_id": batch_id }),
+            )
+            .await?
+            {
+                return ctx.emit_ok("pelican.delete", &val);
+            }
             codex_pelican::delete(batch_id.clone())
                 .await
                 .map_err(CliError::general)?;
             ctx.emit_ok("pelican.delete", &json!({ "deleted": batch_id }))
         }
         PelicanCmd::Retention { days } => {
+            if let Some(d) = days {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "pelican.update_retention",
+                    json!({ "days": d }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("pelican.retention", &val);
+                }
+            }
             let settings = if let Some(d) = days {
                 codex_pelican::update_retention_days(d)
                     .await
@@ -316,6 +453,11 @@ pub async fn run_pelican(ctx: &CliContext, cmd: PelicanCmd) -> Result<(), CliErr
             ctx.emit_ok("pelican.retention", &settings)
         }
         PelicanCmd::Cleanup => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "pelican.cleanup", json!({})).await?
+            {
+                return ctx.emit_ok("pelican.cleanup", &val);
+            }
             let sum = codex_pelican::cleanup_expired()
                 .await
                 .map_err(CliError::general)?;
@@ -325,6 +467,11 @@ pub async fn run_pelican(ctx: &CliContext, cmd: PelicanCmd) -> Result<(), CliErr
             if !ctx.dry_run && !ctx.confirm("Clear ALL Pelican batches and artifacts?")? {
                 return Ok(());
             }
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "pelican.clear_all", json!({})).await?
+            {
+                return ctx.emit_ok("pelican.clear_all", &val);
+            }
             let sum = codex_pelican::clear_all()
                 .await
                 .map_err(CliError::general)?;
@@ -333,7 +480,7 @@ pub async fn run_pelican(ctx: &CliContext, cmd: PelicanCmd) -> Result<(), CliErr
     }
 }
 
-pub fn run_session(ctx: &CliContext, cmd: SessionCmd) -> Result<(), CliError> {
+pub async fn run_session(ctx: &CliContext, cmd: SessionCmd) -> Result<(), CliError> {
     match cmd {
         SessionCmd::List { title, content } => {
             let sessions = codex_session_manager::list_sessions_across_instances(title, content)
@@ -355,6 +502,11 @@ pub fn run_session(ctx: &CliContext, cmd: SessionCmd) -> Result<(), CliError> {
             if !ctx.dry_run && !ctx.confirm("Permanently empty Codex session trash?")? {
                 return Ok(());
             }
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "session.empty_trash", json!({})).await?
+            {
+                return ctx.emit_ok("session.empty_trash", &val);
+            }
             let sum = codex_session_manager::empty_session_trash_across_instances()
                 .map_err(CliError::general)?;
             ctx.emit_ok("session.empty_trash", &sum)
@@ -362,7 +514,7 @@ pub fn run_session(ctx: &CliContext, cmd: SessionCmd) -> Result<(), CliError> {
     }
 }
 
-pub fn run_wakeup(ctx: &CliContext, cmd: WakeupCmd) -> Result<(), CliError> {
+pub async fn run_wakeup(ctx: &CliContext, cmd: WakeupCmd) -> Result<(), CliError> {
     match cmd {
         WakeupCmd::Status => {
             let overview = codex_wakeup::load_overview().map_err(CliError::general)?;
@@ -373,6 +525,11 @@ pub fn run_wakeup(ctx: &CliContext, cmd: WakeupCmd) -> Result<(), CliError> {
             ctx.emit_ok("wakeup.history", &items)
         }
         WakeupCmd::ClearHistory => {
+            if let Some(val) =
+                crate::ipc_client::maybe_forward(ctx, "wakeup.clear_history", json!({})).await?
+            {
+                return ctx.emit_ok("wakeup.clear_history", &val);
+            }
             codex_wakeup::clear_history().map_err(CliError::general)?;
             ctx.emit_ok("wakeup.clear_history", &json!({ "cleared": true }))
         }

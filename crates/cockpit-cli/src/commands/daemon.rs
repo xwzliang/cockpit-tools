@@ -1,22 +1,18 @@
 use clap::Subcommand;
 use cockpit_core::host_runtime::{DomainEvent, HostRuntime, NotificationRequest};
-use cockpit_core::ipc::{self, IpcEventFrame, IpcRequest, IpcResponse};
+use cockpit_core::ipc::{self, IpcEventFrame};
+use cockpit_core::ipc_server;
 use cockpit_core::modules::{
     auto_local_import, codex_app_injection, codex_local_access, codex_oauth, codex_temp_login,
-    codex_wakeup_scheduler, config, kiro_oauth, provider_token_keeper, trae_oauth, wakeup_scheduler,
-    web_report, websocket, windsurf_oauth, workbuddy_auto_checkin, zed_oauth,
+    codex_wakeup_scheduler, config, kiro_oauth, provider_token_keeper, trae_oauth,
+    wakeup_scheduler, web_report, websocket, windsurf_oauth, workbuddy_auto_checkin, zed_oauth,
 };
 use cockpit_core::store_lock::{StoreFileLock, StoreLockError};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, Notify};
-
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
 
 use crate::ipc_client;
 use crate::output::{CliContext, CliError};
@@ -58,17 +54,6 @@ pub enum DaemonCmd {
     UninstallService,
 }
 
-#[derive(Clone)]
-struct DaemonState {
-    started_at: Instant,
-    pid: u32,
-    data_dir: PathBuf,
-    sock_path: PathBuf,
-    loops: Vec<&'static str>,
-    shutdown: Arc<Notify>,
-    events_tx: broadcast::Sender<String>,
-}
-
 struct DaemonHostRuntime {
     events_tx: broadcast::Sender<String>,
 }
@@ -107,7 +92,6 @@ pub async fn run(ctx: &CliContext, cmd: DaemonCmd) -> Result<(), CliError> {
             no_schedulers,
         } => {
             run_daemon(
-                ctx,
                 data_dir,
                 sock_path,
                 no_ws,
@@ -158,7 +142,6 @@ pub async fn run(ctx: &CliContext, cmd: DaemonCmd) -> Result<(), CliError> {
             )
             .await
             .map_err(|e| CliError::not_found(format!("Daemon is not reachable: {e}")))?;
-            // Wait briefly for socket cleanup.
             for _ in 0..20 {
                 if !sock_path.exists() {
                     break;
@@ -226,7 +209,6 @@ pub async fn run(ctx: &CliContext, cmd: DaemonCmd) -> Result<(), CliError> {
 }
 
 async fn run_daemon(
-    _ctx: &CliContext,
     data_dir: PathBuf,
     sock_path: PathBuf,
     no_ws: bool,
@@ -314,35 +296,19 @@ async fn run_daemon(
     }
 
     let shutdown = Arc::new(Notify::new());
-    let state = DaemonState {
-        started_at: Instant::now(),
-        pid: std::process::id(),
-        data_dir: data_dir.clone(),
-        sock_path: sock_path.clone(),
-        loops: loops.clone(),
-        shutdown: shutdown.clone(),
+    let server = ipc_server::start_unix_server(
+        data_dir,
+        sock_path.clone(),
+        "daemon",
+        loops.clone(),
         events_tx,
-    };
-
-    #[cfg(unix)]
-    let listener = {
-        if sock_path.exists() {
-            let _ = std::fs::remove_file(&sock_path);
-        }
-        let listener = UnixListener::bind(&sock_path).map_err(|e| {
-            CliError::general(format!(
-                "Failed to bind daemon socket {}: {e}",
-                sock_path.display()
-            ))
-        })?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-        listener
-    };
+        shutdown.clone(),
+    )
+    .map_err(CliError::general)?;
 
     eprintln!(
         "cockpit daemon started (pid={}, sock={}, loops={})",
-        state.pid,
+        std::process::id(),
         sock_path.display(),
         loops.join(",")
     );
@@ -354,26 +320,10 @@ async fn run_daemon(
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
             .map_err(|e| CliError::general(e.to_string()))?;
 
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    if let Ok((stream, _)) = accepted {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            handle_client(st, stream).await;
-                        });
-                    }
-                }
-                _ = state.shutdown.notified() => {
-                    break;
-                }
-                _ = sigterm.recv() => {
-                    break;
-                }
-                _ = sigint.recv() => {
-                    break;
-                }
-            }
+        tokio::select! {
+            _ = shutdown.notified() => {}
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
         }
     }
 
@@ -382,18 +332,14 @@ async fn run_daemon(
         let _ = tokio::signal::ctrl_c().await;
     }
 
+    server.stop();
     codex_app_injection::stop_all();
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&sock_path);
-    }
     eprintln!("cockpit daemon stopped.");
     Ok(())
 }
 
 fn spawn_periodic_refresh_loop() {
     tokio::spawn(async {
-        // Lightweight periodic tick that respects `UserConfig` refresh settings.
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         let mut elapsed_minutes: u64 = 0;
         loop {
@@ -409,103 +355,6 @@ fn spawn_periodic_refresh_loop() {
             }
         }
     });
-}
-
-#[cfg(unix)]
-async fn handle_client(state: DaemonState, stream: UnixStream) {
-    let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let Ok(Some(raw)) = lines.next_line().await else {
-        return;
-    };
-    let req: IpcRequest = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = IpcResponse::err(0, -32700, format!("Parse error: {e}"), None);
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
-            }
-            return;
-        }
-    };
-
-    if req.method == "daemon.subscribe" {
-        let mut rx = state.events_tx.subscribe();
-        let ack = IpcResponse::ok(req.id, json!({ "subscribed": true }));
-        if let Ok(s) = serde_json::to_string(&ack) {
-            if writer.write_all(format!("{s}\n").as_bytes()).await.is_err() {
-                return;
-            }
-        }
-        while let Ok(evt_line) = rx.recv().await {
-            if writer
-                .write_all(format!("{evt_line}\n").as_bytes())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        return;
-    }
-
-    let resp = dispatch_ipc(&state, &req).await;
-    if let Ok(s) = serde_json::to_string(&resp) {
-        let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
-        let _ = writer.flush().await;
-    }
-}
-
-async fn dispatch_ipc(state: &DaemonState, req: &IpcRequest) -> IpcResponse {
-    match req.method.as_str() {
-        "daemon.ping" => IpcResponse::ok(req.id, json!({ "pong": true, "pid": state.pid })),
-        "daemon.status" => {
-            let cfg = config::get_user_config();
-            IpcResponse::ok(
-                req.id,
-                json!({
-                    "pid": state.pid,
-                    "uptime_secs": state.started_at.elapsed().as_secs(),
-                    "data_dir": state.data_dir,
-                    "socket_path": state.sock_path,
-                    "loops": state.loops,
-                    "ws_enabled": cfg.ws_enabled,
-                    "ws_port": cfg.ws_port,
-                    "report_enabled": cfg.report_enabled,
-                    "report_port": cfg.report_port,
-                    "schema_version": ipc::IPC_SCHEMA_VERSION,
-                }),
-            )
-        }
-        "daemon.stop" => {
-            state.shutdown.notify_waiters();
-            IpcResponse::ok(req.id, json!({ "stopping": true, "pid": state.pid }))
-        }
-        "daemon.reload" => match config::load_user_config() {
-            Ok(_) => IpcResponse::ok(req.id, json!({ "reloaded": true })),
-            Err(e) => IpcResponse::err(req.id, -32000, e, None),
-        },
-        "config.get" => {
-            let cfg = config::get_user_config();
-            match serde_json::to_value(cfg) {
-                Ok(v) => IpcResponse::ok(req.id, v),
-                Err(e) => IpcResponse::err(req.id, -32000, e.to_string(), None),
-            }
-        }
-        "account.current" => {
-            let platform = req
-                .params
-                .get("platform")
-                .and_then(Value::as_str)
-                .unwrap_or("antigravity");
-            let id = match platform.parse::<crate::platform::PlatformId>() {
-                Ok(pid) => crate::commands::account::current_account_id(pid),
-                Err(e) => return IpcResponse::err(req.id, -32602, e, None),
-            };
-            IpcResponse::ok(req.id, json!({ "platform": platform, "account_id": id }))
-        }
-        other => IpcResponse::err(req.id, -32601, format!("Method not found: {other}"), None),
-    }
 }
 
 fn service_definition(exe: &Path, data_dir: &Path) -> (Option<PathBuf>, String) {

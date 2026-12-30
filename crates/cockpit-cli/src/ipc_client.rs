@@ -3,6 +3,51 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::output::{CliContext, CliError};
+
+/// Attempt to forward a CLI operation to the running daemon (`daemon.sock`) or
+/// GUI (`gui.sock`). Returns:
+/// - `Ok(Some(value))` when handled over IPC
+/// - `Ok(None)` when `--no-daemon` is set or no IPC endpoint is reachable
+///   (caller falls back cleanly to `StoreFileLock`-guarded direct access)
+/// - `Err(CliError)` when the live IPC server returned an error response
+pub async fn maybe_forward(
+    ctx: &CliContext,
+    method: &str,
+    params: Value,
+) -> Result<Option<Value>, CliError> {
+    if ctx.no_daemon {
+        return Ok(None);
+    }
+    let data_dir = ctx.resolve_data_dir()?;
+    let timeout = ctx.timeout_secs.unwrap_or(30);
+    let target = ipc::resolve_transport_target(&data_dir, ctx.no_daemon, ctx.daemon_sock.as_deref());
+    let res = try_call(
+        &data_dir,
+        ctx.no_daemon,
+        ctx.daemon_sock.as_deref(),
+        method,
+        params,
+        timeout,
+    )
+    .await;
+    match res {
+        Ok(Some(val)) => {
+            if ctx.verbose > 0 {
+                eprintln!("[ipc] forwarded {method} via {target:?}");
+            }
+            Ok(Some(val))
+        }
+        Ok(None) => {
+            if ctx.verbose > 1 {
+                eprintln!("[ipc] no live endpoint for {method}; using direct StoreFileLock access");
+            }
+            Ok(None)
+        }
+        Err(msg) => Err(CliError::general(msg)),
+    }
+}
+
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]

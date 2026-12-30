@@ -2,6 +2,7 @@ pub mod core_hooks;
 pub mod error;
 pub mod host_runtime;
 pub mod ipc;
+pub mod ipc_server;
 pub mod models;
 pub mod modules;
 pub mod runtime;
