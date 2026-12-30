@@ -715,6 +715,7 @@ pub fn run() {
 
             apply_startup_minimized(&app.handle());
             modules::workbuddy_auto_checkin::start_auto_checkin_scheduler();
+            modules::workbuddy_ai_auto_checkin::start_auto_checkin_scheduler();
 
             Ok(())
         })
@@ -1358,6 +1359,12 @@ pub fn run() {
             commands::workbuddy_ai::switch_workbuddy_ai_account,
             commands::workbuddy_ai::get_checkin_status_workbuddy_ai,
             commands::workbuddy_ai::checkin_workbuddy_ai,
+            commands::workbuddy_ai::get_workbuddy_ai_auto_checkin_config,
+            commands::workbuddy_ai::migrate_workbuddy_ai_auto_checkin_config,
+            commands::workbuddy_ai::save_workbuddy_ai_auto_checkin_config,
+            commands::workbuddy_ai::get_workbuddy_ai_auto_checkin_logs,
+            commands::workbuddy_ai::clear_workbuddy_ai_auto_checkin_logs,
+            commands::workbuddy_ai::run_workbuddy_ai_auto_checkin_now,
             // WorkBuddy Instance Commands
             commands::workbuddy_instance::workbuddy_get_instance_defaults,
             commands::workbuddy_instance::workbuddy_list_instances,

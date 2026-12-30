@@ -5,7 +5,8 @@ use cockpit_core::ipc_server;
 use cockpit_core::modules::{
     auto_local_import, codex_app_injection, codex_local_access, codex_oauth, codex_temp_login,
     codex_wakeup_scheduler, config, kiro_oauth, provider_token_keeper, trae_oauth,
-    wakeup_scheduler, web_report, websocket, windsurf_oauth, workbuddy_auto_checkin, zed_oauth,
+    wakeup_scheduler, web_report, websocket, windsurf_oauth, workbuddy_ai_auto_checkin,
+    workbuddy_auto_checkin, zed_oauth,
 };
 use cockpit_core::store_lock::{StoreFileLock, StoreLockError};
 use serde_json::json;
@@ -290,6 +291,8 @@ async fn run_daemon(
 
         workbuddy_auto_checkin::start_auto_checkin_scheduler();
         loops.push("workbuddy_auto_checkin");
+        workbuddy_ai_auto_checkin::start_auto_checkin_scheduler();
+        loops.push("workbuddy_ai_auto_checkin");
 
         spawn_periodic_refresh_loop();
         loops.push("periodic_refresh");

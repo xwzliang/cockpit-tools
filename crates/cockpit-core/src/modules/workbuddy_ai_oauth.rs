@@ -465,6 +465,65 @@ fn checkin_client() -> Result<Client, String> {
         .map_err(|error| format!("创建 WorkBuddy AI 签到 HTTP 客户端失败: {error}"))
 }
 
+const CHECKIN_CLAIM_RETRY_DELAYS: [u64; 2] = [2, 4];
+
+fn inactive_checkin_status() -> CheckinStatusResponse {
+    CheckinStatusResponse {
+        today_checked_in: false,
+        active: false,
+        streak_days: 0,
+        daily_credit: 0,
+        today_credit: None,
+        next_streak_day: None,
+        is_streak_day: None,
+        checkin_dates: None,
+        streak_bonus_days: None,
+        streak_bonus_credit: None,
+    }
+}
+
+fn checked_in_checkin_status() -> CheckinStatusResponse {
+    CheckinStatusResponse {
+        today_checked_in: true,
+        active: true,
+        streak_days: 0,
+        daily_credit: 0,
+        today_credit: None,
+        next_streak_day: None,
+        is_streak_day: None,
+        checkin_dates: None,
+        streak_bonus_days: None,
+        streak_bonus_credit: None,
+    }
+}
+
+fn parse_checkin_code(body: &Value) -> i64 {
+    body.get("code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(-1)
+}
+
+fn is_already_checked_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    message.contains("已签到")
+        || message.contains("已领取")
+        || lower.contains("already check")
+        || lower.contains("already claim")
+}
+
+fn is_transient_checkin_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn parse_checkin_status_payload(body: &Value) -> Result<CheckinStatusResponse, String> {
+    let payload = body.get("data").unwrap_or(&Value::Null);
+    if payload.is_null() {
+        return Ok(inactive_checkin_status());
+    }
+    super::codebuddy_cn_oauth::parse_checkin_status_data(payload)
+        .map_err(|error| format!("解析 WorkBuddy AI 签到状态失败: {error}"))
+}
+
 pub async fn get_checkin_status(session: &Value) -> Result<CheckinStatusResponse, String> {
     let client = checkin_client()?;
     let headers = billing_headers(session)?;
@@ -475,35 +534,31 @@ pub async fn get_checkin_status(session: &Value) -> Result<CheckinStatusResponse
             .json(&json!({})),
     )
     .await?;
-    let payload = data(status, &body)?;
-    serde_json::from_value(payload.clone())
-        .map_err(|error| format!("解析 WorkBuddy AI 签到状态失败: {error}"))
-}
-
-pub async fn perform_checkin(session: &Value) -> Result<CheckinResponse, String> {
-    let client = checkin_client()?;
-    let headers = billing_headers(session)?;
-    let (status, body) = request_json(
-        client
-            .post(format!("{ORIGIN}/v2/billing/meter/daily-checkin"))
-            .headers(headers)
-            .json(&json!({})),
-    )
-    .await?;
-    let code = body
-        .get("code")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-        .unwrap_or(-1);
+    let code = parse_checkin_code(&body);
+    if code == 1001 {
+        return Ok(checked_in_checkin_status());
+    }
     if !status.is_success() || (code != 0 && code != 200) {
         let message = body
             .get("msg")
             .or_else(|| body.get("message"))
             .and_then(Value::as_str)
-            .unwrap_or("Check-in failed")
-            .to_string();
+            .unwrap_or("Check-in status query failed");
+        if is_already_checked_message(message) {
+            return Ok(checked_in_checkin_status());
+        }
+        return Err(format!("WorkBuddy AI 签到状态查询失败: {message}"));
+    }
+    parse_checkin_status_payload(&body)
+}
+
+pub async fn perform_checkin(session: &Value) -> Result<CheckinResponse, String> {
+    let client = checkin_client()?;
+    let status_snapshot = get_checkin_status(session).await?;
+    if !status_snapshot.active {
         return Ok(CheckinResponse {
             success: false,
-            message: Some(message),
+            message: Some("签到活动未开启或不适用".to_string()),
             reward: None,
             credit: None,
             streak_days: None,
@@ -511,30 +566,108 @@ pub async fn perform_checkin(session: &Value) -> Result<CheckinResponse, String>
             next_checkin_in: None,
         });
     }
-    let payload = body.get("data").cloned().unwrap_or(Value::Null);
-    let credit = payload
-        .get("credit")
-        .or_else(|| payload.get("credits"))
-        .and_then(Value::as_i64);
-    let streak_days = payload
-        .get("streak_days")
-        .or_else(|| payload.get("streakDays"))
-        .and_then(Value::as_i64);
-    let is_streak_day = payload
-        .get("is_streak_day")
-        .or_else(|| payload.get("isStreakDay"))
-        .and_then(Value::as_bool);
-    let next_checkin_in = payload
-        .get("next_checkin_in")
-        .or_else(|| payload.get("nextCheckinIn"))
-        .and_then(Value::as_i64);
-    Ok(CheckinResponse {
-        success: true,
-        message: body.get("msg").and_then(Value::as_str).map(str::to_string),
-        reward: if payload.is_null() { None } else { Some(payload) },
-        credit,
-        streak_days,
-        is_streak_day,
-        next_checkin_in,
-    })
+    if status_snapshot.today_checked_in {
+        return Ok(CheckinResponse {
+            success: false,
+            message: Some("今日已签到".to_string()),
+            reward: None,
+            credit: status_snapshot.today_credit,
+            streak_days: Some(status_snapshot.streak_days),
+            is_streak_day: status_snapshot.is_streak_day,
+            next_checkin_in: None,
+        });
+    }
+
+    let headers = billing_headers(session)?;
+    let mut last_error: Option<String> = None;
+    for attempt in 0..=CHECKIN_CLAIM_RETRY_DELAYS.len() {
+        let result = request_json(
+            client
+                .post(format!("{ORIGIN}/v2/billing/meter/daily-checkin"))
+                .headers(headers.clone())
+                .json(&json!({})),
+        )
+        .await;
+        match result {
+            Ok((status, body)) => {
+                let code = parse_checkin_code(&body);
+                if status.is_success() && (code == 0 || code == 200) {
+                    let payload = body.get("data").cloned().unwrap_or(Value::Null);
+                    let credit = payload
+                        .get("credit")
+                        .or_else(|| payload.get("credits"))
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                    let streak_days = payload
+                        .get("streak_days")
+                        .or_else(|| payload.get("streakDays"))
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                    let is_streak_day = payload
+                        .get("is_streak_day")
+                        .or_else(|| payload.get("isStreakDay"))
+                        .and_then(Value::as_bool);
+                    let next_checkin_in = payload
+                        .get("next_checkin_in")
+                        .or_else(|| payload.get("nextCheckinIn"))
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                    return Ok(CheckinResponse {
+                        success: true,
+                        message: body.get("msg").and_then(Value::as_str).map(str::to_string),
+                        reward: if payload.is_null() {
+                            None
+                        } else {
+                            Some(payload)
+                        },
+                        credit,
+                        streak_days,
+                        is_streak_day,
+                        next_checkin_in,
+                    });
+                }
+                let message = body
+                    .get("msg")
+                    .or_else(|| body.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Check-in failed")
+                    .to_string();
+                if code == 1001 || is_already_checked_message(&message) {
+                    return Ok(CheckinResponse {
+                        success: false,
+                        message: Some(message),
+                        reward: None,
+                        credit: None,
+                        streak_days: None,
+                        is_streak_day: None,
+                        next_checkin_in: None,
+                    });
+                }
+                if is_transient_checkin_status(status)
+                    && attempt < CHECKIN_CLAIM_RETRY_DELAYS.len()
+                {
+                    tokio::time::sleep(Duration::from_secs(CHECKIN_CLAIM_RETRY_DELAYS[attempt]))
+                        .await;
+                    last_error = Some(message);
+                    continue;
+                }
+                return Ok(CheckinResponse {
+                    success: false,
+                    message: Some(message),
+                    reward: None,
+                    credit: None,
+                    streak_days: None,
+                    is_streak_day: None,
+                    next_checkin_in: None,
+                });
+            }
+            Err(error) => {
+                if attempt < CHECKIN_CLAIM_RETRY_DELAYS.len() {
+                    tokio::time::sleep(Duration::from_secs(CHECKIN_CLAIM_RETRY_DELAYS[attempt]))
+                        .await;
+                    last_error = Some(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "WorkBuddy AI 签到失败".to_string()))
 }

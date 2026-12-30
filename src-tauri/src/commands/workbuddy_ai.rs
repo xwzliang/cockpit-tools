@@ -186,12 +186,12 @@ pub async fn switch_workbuddy_ai_account(app: AppHandle, account_id: String) -> 
 pub async fn get_checkin_status_workbuddy_ai(
     account_id: String,
 ) -> Result<CheckinStatusResponse, String> {
-    let account = blocking(move || workbuddy_ai_account::load(&account_id)).await?;
-    let session = account
-        .auth_raw
-        .as_ref()
-        .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
-    workbuddy_ai_oauth::get_checkin_status(session).await
+    let session = blocking(move || {
+        let account = workbuddy_ai_account::load(&account_id)?;
+        workbuddy_ai_account::load_session(&account)
+    })
+    .await?;
+    workbuddy_ai_oauth::get_checkin_status(&session).await
 }
 
 #[tauri::command]
@@ -200,12 +200,13 @@ pub async fn checkin_workbuddy_ai(
     account_id: String,
 ) -> Result<CheckinResponse, String> {
     let id = account_id.clone();
-    let account = blocking(move || workbuddy_ai_account::load(&id)).await?;
-    let session = account
-        .auth_raw
-        .as_ref()
-        .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
-    let response = workbuddy_ai_oauth::perform_checkin(session).await?;
+    let (account, session) = blocking(move || {
+        let account = workbuddy_ai_account::load(&id)?;
+        let session = workbuddy_ai_account::load_session(&account)?;
+        Ok::<_, String>((account, session))
+    })
+    .await?;
+    let response = workbuddy_ai_oauth::perform_checkin(&session).await?;
     if response.success {
         let now = chrono::Utc::now().timestamp();
         let streak = response
@@ -222,6 +223,16 @@ pub async fn checkin_workbuddy_ai(
             workbuddy_ai_account::update_checkin_info(&id, Some(now), streak, reward)
         })
         .await;
+        if let Ok(usage) = workbuddy_ai_oauth::credit_usage(&session).await {
+            let id = account_id.clone();
+            let token = session
+                .pointer("/auth/accessToken")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&account.access_token)
+                .to_string();
+            let _ =
+                blocking(move || workbuddy_ai_account::update_quota(&id, &token, Ok(usage))).await;
+        }
         let _ = crate::modules::tray::update_tray_menu(&app);
         let _ = app.emit(
             "workbuddy_ai:checkin_completed",
@@ -234,4 +245,45 @@ pub async fn checkin_workbuddy_ai(
         );
     }
     Ok(response)
+}
+
+#[tauri::command]
+pub fn get_workbuddy_ai_auto_checkin_config(
+) -> Result<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig, String> {
+    crate::modules::workbuddy_ai_auto_checkin::get_config_checked()
+}
+
+#[tauri::command]
+pub fn migrate_workbuddy_ai_auto_checkin_config(
+    legacy_config: crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig,
+) -> Result<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig, String> {
+    crate::modules::workbuddy_ai_auto_checkin::migrate_config_if_missing(&legacy_config)
+}
+
+#[tauri::command]
+pub fn save_workbuddy_ai_auto_checkin_config(
+    config: crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinConfig,
+) -> Result<(), String> {
+    crate::modules::workbuddy_ai_auto_checkin::save_config(&config)
+}
+
+#[tauri::command]
+pub fn get_workbuddy_ai_auto_checkin_logs(
+) -> Result<Vec<crate::modules::workbuddy_auto_checkin::WorkbuddyAutoCheckinLogRecord>, String> {
+    crate::modules::workbuddy_ai_auto_checkin::get_logs_checked()
+}
+
+#[tauri::command]
+pub fn clear_workbuddy_ai_auto_checkin_logs() -> Result<(), String> {
+    crate::modules::workbuddy_ai_auto_checkin::save_logs(&[])
+}
+
+#[tauri::command]
+pub async fn run_workbuddy_ai_auto_checkin_now(
+    force: Option<bool>,
+) -> Result<String, String> {
+    crate::modules::workbuddy_ai_auto_checkin::run_workbuddy_ai_auto_checkin_cycle_if_needed(
+        force.unwrap_or(false),
+    )
+    .await
 }

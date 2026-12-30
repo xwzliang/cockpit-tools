@@ -13,6 +13,7 @@ import {
   CodebuddySuiteAccountsSharedView,
   type CodebuddySuiteAccountsPlatformConfig,
 } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
+import { WorkbuddyAiCheckinModal } from '../components/codebuddy-suite/CodebuddySuiteCheckinModal';
 
 const WORKBUDDY_AI_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.workbuddy_ai.flow_notice_collapsed';
 const WORKBUDDY_AI_CURRENT_ACCOUNT_ID_KEY = 'agtools.workbuddy_ai.current_account_id';
@@ -98,6 +99,7 @@ const workbuddyAiPlatformConfig: CodebuddySuiteAccountsPlatformConfig<WorkbuddyA
   usagePrefix: 'workbuddy',
   quotaPrefix: 'workbuddy',
   tableUsageClassName: 'workbuddy-table-usage',
+  CheckinModal: WorkbuddyAiCheckinModal,
 };
 
 export function WorkbuddyAiAccountsPage() {

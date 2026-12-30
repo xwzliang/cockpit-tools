@@ -30,7 +30,10 @@ import {
 import type { CodebuddySuiteAccountBase, WorkbuddyAccount } from '../../types/codebuddy-suite';
 import type { CheckinStatusResponse, CheckinResponse } from '../../types/codebuddy';
 import { useEscClose } from '../../hooks/useEscClose';
-import { WorkbuddyAutoCheckinConfigModal } from './WorkbuddyAutoCheckinConfigModal';
+import {
+  WorkbuddyAutoCheckinConfigModal,
+  type WorkbuddyAutoCheckinConfigModalAdapter,
+} from './WorkbuddyAutoCheckinConfigModal';
 import {
   getWorkbuddyAutoCheckinConfig,
   getWorkbuddyAutoCheckinConfigAsync,
@@ -39,6 +42,21 @@ import {
   WorkbuddyAutoCheckinConfig,
 } from '../../services/workbuddyAutoCheckinService';
 
+export interface WorkbuddyAutoCheckinAdapter {
+  configChangedEvent: string;
+  getConfig: () => WorkbuddyAutoCheckinConfig;
+  getConfigAsync: () => Promise<WorkbuddyAutoCheckinConfig>;
+  saveConfigAsync: (config: WorkbuddyAutoCheckinConfig) => Promise<void>;
+  configModalAdapter?: WorkbuddyAutoCheckinConfigModalAdapter;
+}
+
+const DEFAULT_AUTO_CHECKIN_ADAPTER: WorkbuddyAutoCheckinAdapter = {
+  configChangedEvent: WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+  getConfig: getWorkbuddyAutoCheckinConfig,
+  getConfigAsync: getWorkbuddyAutoCheckinConfigAsync,
+  saveConfigAsync: saveWorkbuddyAutoCheckinConfigAsync,
+};
+
 interface CodebuddySuiteCheckinModalProps<TAccount extends CodebuddySuiteAccountBase> {
   accounts: TAccount[];
   getCheckinStatus: (accountId: string) => Promise<CheckinStatusResponse>;
@@ -46,6 +64,8 @@ interface CodebuddySuiteCheckinModalProps<TAccount extends CodebuddySuiteAccount
   getDisplayEmail: (account: TAccount) => string;
   onClose: () => void;
   onCheckinComplete?: () => void;
+  platformLabel?: string;
+  autoCheckinAdapter?: WorkbuddyAutoCheckinAdapter;
 }
 
 /** 与官方 WorkBuddy uiState 对齐 */
@@ -92,6 +112,8 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
   getDisplayEmail,
   onClose,
   onCheckinComplete,
+  platformLabel = 'WorkBuddy',
+  autoCheckinAdapter = DEFAULT_AUTO_CHECKIN_ADAPTER,
 }: CodebuddySuiteCheckinModalProps<TAccount>) {
   const { t } = useTranslation();
   useEscClose(true, onClose);
@@ -100,22 +122,22 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
   const [refreshLoading, setRefreshLoading] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [autoCheckinConfig, setAutoCheckinConfig] = useState<WorkbuddyAutoCheckinConfig>(() =>
-    getWorkbuddyAutoCheckinConfig(),
+    autoCheckinAdapter.getConfig(),
   );
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     const handleConfigChange = () => {
-      void getWorkbuddyAutoCheckinConfigAsync().then((nextConfig) => {
+      void autoCheckinAdapter.getConfigAsync().then((nextConfig) => {
         if (!disposed) {
           setAutoCheckinConfig(nextConfig);
         }
       });
     };
     handleConfigChange();
-    window.addEventListener(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange);
-    void listen(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange)
+    window.addEventListener(autoCheckinAdapter.configChangedEvent, handleConfigChange);
+    void listen(autoCheckinAdapter.configChangedEvent, handleConfigChange)
       .then((stopListening) => {
         if (disposed) {
           stopListening();
@@ -129,9 +151,9 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
     return () => {
       disposed = true;
       unlisten?.();
-      window.removeEventListener(WORKBUDDY_AUTO_CHECKIN_CONFIG_CHANGED_EVENT, handleConfigChange);
+      window.removeEventListener(autoCheckinAdapter.configChangedEvent, handleConfigChange);
     };
-  }, []);
+  }, [autoCheckinAdapter]);
 
   useEffect(() => {
     if (accounts.length > 0) {
@@ -338,7 +360,6 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
   const inactiveCount = Object.values(accountStates).filter(
     (s) => s.uiState === 'inactive',
   ).length;
-  const platformLabel = 'WorkBuddy';
 
   return (
     <div className="modal-overlay">
@@ -666,8 +687,9 @@ export function CodebuddySuiteCheckinModal<TAccount extends CodebuddySuiteAccoun
         {showConfigModal && (
           <WorkbuddyAutoCheckinConfigModal
             config={autoCheckinConfig}
+            adapter={autoCheckinAdapter.configModalAdapter}
             onSave={async (newConfig) => {
-              await saveWorkbuddyAutoCheckinConfigAsync(newConfig);
+              await autoCheckinAdapter.saveConfigAsync(newConfig);
               setAutoCheckinConfig(newConfig);
             }}
             onClose={() => setShowConfigModal(false)}
@@ -696,6 +718,54 @@ export function WorkbuddyCheckinModal({
       getCheckinStatus={workbuddyService.getCheckinStatusWorkbuddy}
       performCheckin={workbuddyService.checkinWorkbuddy}
       getDisplayEmail={getAccountDisplayEmail}
+      onClose={onClose}
+      onCheckinComplete={onCheckinComplete}
+    />
+  );
+}
+
+import * as workbuddyAiService from '../../services/workbuddyAiService';
+import {
+  WORKBUDDY_AI_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+  WORKBUDDY_AI_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
+  clearWorkbuddyAiAutoCheckinLogs,
+  getWorkbuddyAiAutoCheckinConfig,
+  getWorkbuddyAiAutoCheckinConfigAsync,
+  getWorkbuddyAiAutoCheckinLogsAsync,
+  runWorkbuddyAiAutoCheckinCycleIfNeeded,
+  saveWorkbuddyAiAutoCheckinConfigAsync,
+} from '../../services/workbuddyAiAutoCheckinService';
+
+const WORKBUDDY_AI_AUTO_CHECKIN_ADAPTER: WorkbuddyAutoCheckinAdapter = {
+  configChangedEvent: WORKBUDDY_AI_AUTO_CHECKIN_CONFIG_CHANGED_EVENT,
+  getConfig: getWorkbuddyAiAutoCheckinConfig,
+  getConfigAsync: getWorkbuddyAiAutoCheckinConfigAsync,
+  saveConfigAsync: saveWorkbuddyAiAutoCheckinConfigAsync,
+  configModalAdapter: {
+    logsChangedEvent: WORKBUDDY_AI_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
+    getLogs: getWorkbuddyAiAutoCheckinLogsAsync,
+    clearLogs: clearWorkbuddyAiAutoCheckinLogs,
+    runCycle: runWorkbuddyAiAutoCheckinCycleIfNeeded,
+  },
+};
+
+export function WorkbuddyAiCheckinModal({
+  accounts,
+  onClose,
+  onCheckinComplete,
+}: {
+  accounts: WorkbuddyAccount[];
+  onClose: () => void;
+  onCheckinComplete?: () => void;
+}) {
+  return (
+    <CodebuddySuiteCheckinModal
+      accounts={accounts}
+      getCheckinStatus={workbuddyAiService.getCheckinStatusWorkbuddyAi}
+      performCheckin={workbuddyAiService.checkinWorkbuddyAi}
+      getDisplayEmail={getAccountDisplayEmail}
+      platformLabel="WorkBuddy AI"
+      autoCheckinAdapter={WORKBUDDY_AI_AUTO_CHECKIN_ADAPTER}
       onClose={onClose}
       onCheckinComplete={onCheckinComplete}
     />

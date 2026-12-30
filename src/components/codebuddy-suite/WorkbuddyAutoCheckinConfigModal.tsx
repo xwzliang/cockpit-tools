@@ -26,16 +26,32 @@ import {
   WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
 } from '../../services/workbuddyAutoCheckinService';
 
+export interface WorkbuddyAutoCheckinConfigModalAdapter {
+  logsChangedEvent: string;
+  getLogs: () => Promise<WorkbuddyAutoCheckinLogRecord[]>;
+  clearLogs: () => Promise<void>;
+  runCycle: (force?: boolean) => Promise<string>;
+}
+
+const DEFAULT_WORKBUDDY_CONFIG_MODAL_ADAPTER: WorkbuddyAutoCheckinConfigModalAdapter = {
+  logsChangedEvent: WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
+  getLogs: getWorkbuddyAutoCheckinLogsAsync,
+  clearLogs: clearWorkbuddyAutoCheckinLogs,
+  runCycle: runWorkbuddyAutoCheckinCycleIfNeeded,
+};
+
 interface WorkbuddyAutoCheckinConfigModalProps {
   config: WorkbuddyAutoCheckinConfig;
   onSave: (newConfig: WorkbuddyAutoCheckinConfig) => Promise<void>;
   onClose: () => void;
+  adapter?: WorkbuddyAutoCheckinConfigModalAdapter;
 }
 
 export function WorkbuddyAutoCheckinConfigModal({
   config,
   onSave,
   onClose,
+  adapter = DEFAULT_WORKBUDDY_CONFIG_MODAL_ADAPTER,
 }: WorkbuddyAutoCheckinConfigModalProps) {
   const { t } = useTranslation();
   useEscClose(true, onClose);
@@ -64,7 +80,7 @@ export function WorkbuddyAutoCheckinConfigModal({
       setLogsError(null);
 
       try {
-        const nextLogs = await getWorkbuddyAutoCheckinLogsAsync();
+        const nextLogs = await adapter.getLogs();
         if (!disposed && currentRequestId === requestId) {
           setLogs(nextLogs);
         }
@@ -84,7 +100,7 @@ export function WorkbuddyAutoCheckinConfigModal({
     const handleLogsChange = () => {
       void loadLogs();
     };
-    void listen(WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT, handleLogsChange)
+    void listen(adapter.logsChangedEvent, handleLogsChange)
       .then((stopListening) => {
         if (disposed) {
           stopListening();
@@ -99,7 +115,7 @@ export function WorkbuddyAutoCheckinConfigModal({
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [adapter]);
 
   const handleSave = async () => {
     const startMin = parseTimeToMinutes(startTime);
@@ -135,8 +151,8 @@ export function WorkbuddyAutoCheckinConfigModal({
     setManualTesting(true);
     setError(null);
     try {
-      const result = await runWorkbuddyAutoCheckinCycleIfNeeded(true);
-      setLogs(await getWorkbuddyAutoCheckinLogsAsync());
+      const result = await adapter.runCycle(true);
+      setLogs(await adapter.getLogs());
       setLogsError(null);
       if (result === 'retry') {
         setError(
@@ -164,7 +180,7 @@ export function WorkbuddyAutoCheckinConfigModal({
   const handleClearLogs = async () => {
     setError(null);
     try {
-      await clearWorkbuddyAutoCheckinLogs();
+      await adapter.clearLogs();
       setLogs([]);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

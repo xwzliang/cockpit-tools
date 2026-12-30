@@ -353,6 +353,18 @@ fn decode(raw: &str, prepare: bool) -> Result<Value, String> {
     workbuddy_auth_crypto::decode_for_edition(&value, true)
 }
 
+pub fn load_session(account: &WorkbuddyAccount) -> Result<Value, String> {
+    let raw = account
+        .auth_raw
+        .as_ref()
+        .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
+    if workbuddy_auth_crypto::contains_encrypted_wrapper(raw) {
+        workbuddy_auth_crypto::prepare_international()?;
+        return workbuddy_auth_crypto::decode_for_edition(raw, true);
+    }
+    Ok(raw.clone())
+}
+
 pub fn current_id() -> Result<Option<String>, String> {
     let path = auth_path()?;
     if workbuddy_account::workbuddy_logout_marker_path(&path).exists() {

@@ -131,6 +131,7 @@ pub mod windsurf_oauth;
 pub mod buddy_resource_api;
 pub mod workbuddy_account;
 pub mod workbuddy_ai_account;
+pub mod workbuddy_ai_auto_checkin;
 pub mod workbuddy_ai_oauth;
 pub mod workbuddy_auth_crypto;
 pub mod workbuddy_auto_checkin;
