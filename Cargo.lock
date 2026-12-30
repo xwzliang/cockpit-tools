@@ -729,6 +729,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3be2ad0423bdbbb0e25bc89add796f3559706d4a95e1bc98e4d9662a957b6a19"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -769,14 +778,21 @@ name = "cockpit-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
+ "clap_complete",
  "cockpit-core",
  "colored",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tabled",
  "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -789,20 +805,24 @@ dependencies = [
  "base64 0.22.1",
  "cbc",
  "chrono",
+ "crypto_box",
  "dirs 5.0.1",
+ "ed25519-dalek",
  "futures",
  "futures-util",
+ "glob",
  "junction",
  "lazy_static",
  "libc",
- "log",
- "mac-notification-sys",
  "md5",
+ "minisign-verify",
  "pbkdf2",
+ "quick-xml 0.40.1",
  "rand 0.8.5",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "reqwest_dav",
  "ring",
  "rsa",
  "rusqlite",
@@ -813,8 +833,6 @@ dependencies = [
  "sha1",
  "sha2",
  "sysinfo",
- "tauri",
- "tauri-plugin-notification",
  "thiserror 2.0.18",
  "tiny_http",
  "tokio",
@@ -830,6 +848,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "windows 0.58.0",
+ "zip",
 ]
 
 [[package]]
