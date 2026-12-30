@@ -2282,6 +2282,9 @@ $edition = [string]$payload.edition
 $customHome = ([string]$payload.workbuddy_home).Trim()
 $sessionJson = [string]$payload.session_json
 $expectedToken = [string]$payload.access_token
+$targetUid = ([string]$payload.target_uid).Trim()
+$shareSessions = $true
+if ($null -ne $payload.share_sessions) { $shareSessions = [bool]$payload.share_sessions }
 
 if ($edition -eq "workbuddy_ai") {
   $configDirName = ".workbuddy-ai"
@@ -2299,17 +2302,26 @@ if ($edition -eq "workbuddy_ai") {
   $procNames = @("WorkBuddy-app", "WorkBuddy")
 }
 
-$localAuth = Join-Path (Join-Path $env:USERPROFILE $configDirName) (Join-Path "auth" $authFileName)
+$defaultConfigDir = Join-Path $env:USERPROFILE $configDirName
+$localAuth = Join-Path $defaultConfigDir (Join-Path "auth" $authFileName)
 $sharedAuth = Join-Path $env:LOCALAPPDATA (Join-Path "CodeBuddyExtension\Data\Public\auth" $authFileName)
 if ($customHome) {
   $authDir = $customHome
   $authFile = Join-Path $authDir $authFileName
+  $parentDir = Split-Path -Parent $customHome
+  if ((Split-Path -Leaf $customHome) -eq "auth" -and $parentDir) {
+    $configDir = $parentDir
+  } else {
+    $configDir = $customHome
+  }
 } elseif ((Test-Path $localAuth) -or (Test-Path ($localAuth.Replace(".info", ".info.migrated"))) -or (Test-Path ($localAuth + ".logged-out"))) {
   $authFile = $localAuth
   $authDir = Split-Path -Parent $authFile
+  $configDir = $defaultConfigDir
 } else {
   $authFile = $sharedAuth
   $authDir = Split-Path -Parent $authFile
+  $configDir = $defaultConfigDir
 }
 
 New-Item -ItemType Directory -Force -Path $authDir | Out-Null
@@ -2424,6 +2436,154 @@ foreach ($req in @("account", "auth", "accounts", "allAccounts")) {
 if (-not $encryptedExisting -and $written.auth.accessToken -ne $expectedToken) {
   throw "ssh_remote_workbuddy_verify_failed:token_mismatch"
 }
+if (-not $targetUid -and $written.account.uid) {
+  $targetUid = ([string]$written.account.uid).Trim()
+}
+
+$remappedSessions = 0
+$remappedSpaces = 0
+$dbPath = Join-Path $configDir "workbuddy.db"
+if ($shareSessions -and $targetUid -and $nodeExe -and (Test-Path $dbPath)) {
+  foreach ($suffix in @("", "-wal", "-shm")) {
+    $src = $dbPath + $suffix
+    if (Test-Path $src) {
+      Copy-Item -Path $src -Destination ($src + ".cockpit.bak") -Force
+    }
+  }
+  $tmpDbOut = Join-Path $env:TEMP ("wb_remap_out_" + [guid]::NewGuid().ToString("N") + ".json")
+  $tmpDbJs = Join-Path $env:TEMP ("wb_remap_" + [guid]::NewGuid().ToString("N") + ".js")
+  try {
+    $remapJs = @'
+const fs = require("fs");
+const { DatabaseSync } = require("node:sqlite");
+const dbPath = process.argv[2];
+const targetUid = String(process.argv[3] || "").trim();
+const outPath = process.argv[4];
+function validUid(u) {
+  return u && u === u.trim() && !u.includes("/") && !u.includes("\\") && !u.includes("..") && !u.includes("\0");
+}
+if (!validUid(targetUid)) {
+  fs.writeFileSync(outPath, JSON.stringify({ updatedSessions: 0, updatedSpaces: 0 }), "utf8");
+  process.exit(0);
+}
+const db = new DatabaseSync(dbPath);
+try {
+  db.exec("PRAGMA busy_timeout = 5000");
+  const colsOf = (table) => new Set(
+    db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((r) => String(r.name))
+  );
+  const sessionCols = colsOf("sessions");
+  if (sessionCols.size === 0) {
+    fs.writeFileSync(outPath, JSON.stringify({ updatedSessions: 0, updatedSpaces: 0 }), "utf8");
+    process.exit(0);
+  }
+  const hasLocalSession = sessionCols.has("transport");
+  const sessionLocalFilter = hasLocalSession ? " AND transport = 'local'" : "";
+  const spaceCols = colsOf("spaces");
+  const hasSpaces = spaceCols.size > 0;
+  const hasLocalSpace = hasSpaces && spaceCols.has("transport");
+  const hasSpaceId = hasSpaces && sessionCols.has("space_id");
+  const spaceFolderCols = colsOf("space_folders");
+  const canMatchSpaces =
+    hasSpaceId &&
+    ["transport", "device_id", "name", "primary_folder_path", "create_folder_path", "source_kind", "status", "created_at"]
+      .every((c) => spaceCols.has(c)) &&
+    spaceFolderCols.has("space_id") &&
+    spaceFolderCols.has("path");
+
+  const sources = new Set();
+  for (const row of db.prepare(
+    `SELECT DISTINCT user_id FROM sessions WHERE (deleted_at IS NULL OR deleted_at = -1)${sessionLocalFilter} AND user_id IS NOT NULL AND user_id != ''`
+  ).all()) {
+    const u = String(row.user_id || "").trim();
+    if (u && u !== targetUid && validUid(u)) sources.add(u);
+  }
+  if (hasSpaces) {
+    const spaceDiscoveryLocal = hasLocalSpace ? " AND transport = 'local'" : "";
+    for (const row of db.prepare(
+      `SELECT DISTINCT user_id FROM spaces WHERE (deleted_at IS NULL OR deleted_at = -1)${spaceDiscoveryLocal} AND user_id IS NOT NULL AND user_id != ''`
+    ).all()) {
+      const u = String(row.user_id || "").trim();
+      if (u && u !== targetUid && validUid(u)) sources.add(u);
+    }
+  }
+
+  let updatedSessions = 0;
+  let updatedSpaces = 0;
+  for (const sourceUid of sources) {
+    db.exec("BEGIN");
+    try {
+      let reuse = false;
+      if (canMatchSpaces) {
+        db.exec("DROP TABLE IF EXISTS temp.matching_spaces; CREATE TEMP TABLE matching_spaces(source TEXT PRIMARY KEY, destination TEXT NOT NULL);");
+        db.prepare(`
+          WITH local AS MATERIALIZED (
+            SELECT id, user_id, device_id, name, source_kind, created_at,
+                   COALESCE(primary_folder_path, create_folder_path) AS folder
+            FROM spaces
+            WHERE user_id IN (?1, ?2) AND transport = 'local' AND status = 'active'
+              AND (deleted_at IS NULL OR deleted_at = -1)
+              AND COALESCE(primary_folder_path, create_folder_path, '') != ''
+          ), folders AS (
+            SELECT space_id, json_group_array(path) AS paths FROM (
+              SELECT space_id, path FROM space_folders JOIN local ON local.id = space_id
+              ORDER BY space_id, path
+            ) GROUP BY space_id
+          ), ranked AS (
+            SELECT id, user_id, first_value(id) OVER (
+              PARTITION BY device_id, name, source_kind, folder, paths
+              ORDER BY (user_id = ?2) DESC, created_at, id
+            ) AS destination
+            FROM local LEFT JOIN folders ON space_id = id
+          )
+          INSERT INTO temp.matching_spaces SELECT id, destination FROM ranked
+          WHERE user_id = ?1 AND id != destination
+        `).run(sourceUid, targetUid);
+        reuse = true;
+      }
+
+      if (hasSpaces) {
+        let spaceFilter = "user_id = ?1 AND user_id != ?2 AND (deleted_at IS NULL OR deleted_at = -1)";
+        if (hasLocalSpace) spaceFilter += " AND transport = 'local'";
+        if (reuse) spaceFilter += " AND id NOT IN (SELECT source FROM temp.matching_spaces)";
+        updatedSpaces += Number(db.prepare(`UPDATE spaces SET user_id = ?2 WHERE ${spaceFilter}`).run(sourceUid, targetUid).changes || 0);
+      }
+
+      let assignment = "user_id = ?2";
+      if (hasSpaceId) {
+        assignment += ", space_id = CASE WHEN space_id IS NULL OR space_id = '-1' THEN space_id ";
+        if (reuse) {
+          assignment += "WHEN space_id IN (SELECT source FROM temp.matching_spaces) THEN (SELECT destination FROM temp.matching_spaces WHERE source = sessions.space_id) ";
+        }
+        assignment += "WHEN space_id IN (SELECT id FROM spaces WHERE user_id = ?2 AND (deleted_at IS NULL OR deleted_at = -1)) THEN space_id ELSE NULL END";
+      }
+      updatedSessions += Number(db.prepare(
+        `UPDATE sessions SET ${assignment} WHERE user_id = ?1 AND user_id != ?2 AND (deleted_at IS NULL OR deleted_at = -1)${sessionLocalFilter}`
+      ).run(sourceUid, targetUid).changes || 0);
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch (_) {}
+      throw err;
+    }
+  }
+  fs.writeFileSync(outPath, JSON.stringify({ updatedSessions, updatedSpaces }), "utf8");
+} finally {
+  db.close();
+}
+'@
+    [IO.File]::WriteAllText($tmpDbJs, $remapJs, (New-Object System.Text.UTF8Encoding($false)))
+    $env:ELECTRON_RUN_AS_NODE = "1"
+    Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+    $dbProc = Start-Process -FilePath $nodeExe -ArgumentList @("`"$tmpDbJs`"", "`"$dbPath`"", "`"$targetUid`"", "`"$tmpDbOut`"") -Wait -PassThru -NoNewWindow
+    if ($dbProc.ExitCode -ne 0 -or -not (Test-Path $tmpDbOut)) { throw "ssh_remote_workbuddy_remap_failed:$($dbProc.ExitCode)" }
+    $remapRes = [IO.File]::ReadAllText($tmpDbOut, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $remappedSessions = [int]$remapRes.updatedSessions
+    $remappedSpaces = [int]$remapRes.updatedSpaces
+  } finally {
+    Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+    Remove-Item $tmpDbOut, $tmpDbJs -Force -ErrorAction SilentlyContinue
+  }
+}
 
 $relaunched = $false
 if ($launcher -and (Test-Path $launcher)) {
@@ -2450,7 +2610,7 @@ if ($launcher -and (Test-Path $launcher)) {
     $relaunched = $true
   }
 }
-Write-Output (@{ ok = $true; auth_file = $authFile; encrypted = $encryptedExisting; relaunched = $relaunched } | ConvertTo-Json -Compress)"#
+Write-Output (@{ ok = $true; auth_file = $authFile; encrypted = $encryptedExisting; relaunched = $relaunched; remapped_sessions = $remappedSessions; remapped_spaces = $remappedSpaces } | ConvertTo-Json -Compress)"#
 }
 
 async fn is_remote_windows(server: &SshServer) -> bool {
@@ -2481,6 +2641,8 @@ async fn upload_and_verify_workbuddy_bundle_for_edition(
     bundle: &WorkbuddyAccountProjectionBundle,
     edition: &str,
     custom_home: &str,
+    target_uid: Option<&str>,
+    share_sessions: bool,
 ) -> Result<(), String> {
     let output = if is_remote_windows(server).await {
         let payload = serde_json::json!({
@@ -2488,6 +2650,8 @@ async fn upload_and_verify_workbuddy_bundle_for_edition(
             "workbuddy_home": custom_home,
             "session_json": bundle.session_json,
             "access_token": bundle.access_token,
+            "target_uid": target_uid.unwrap_or(""),
+            "share_sessions": share_sessions,
             "script": workbuddy_windows_remote_sync_ps(),
         });
         let payload_json = serde_json::to_string(&payload)
@@ -2550,12 +2714,16 @@ async fn upload_and_verify_workbuddy_bundle_for_edition(
 async fn upload_and_verify_workbuddy_bundle(
     server: &SshServer,
     bundle: &WorkbuddyAccountProjectionBundle,
+    target_uid: Option<&str>,
 ) -> Result<(), String> {
+    let share_sessions = crate::modules::config::get_user_config().workbuddy_share_sessions_on_switch;
     upload_and_verify_workbuddy_bundle_for_edition(
         server,
         bundle,
         "workbuddy",
         &server.workbuddy_home,
+        target_uid,
+        share_sessions,
     )
     .await
 }
@@ -2611,11 +2779,15 @@ async fn sync_workbuddy_ai_account_to_server(
         let bundle = tokio::task::spawn_blocking(move || build_workbuddy_ai_projection_bundle(&acct))
             .await
             .map_err(|e| format!("workbuddy_ai_bundle_task_failed: {e}"))??;
+        let share_sessions =
+            crate::modules::config::get_user_config().workbuddy_ai_share_sessions_on_switch;
         upload_and_verify_workbuddy_bundle_for_edition(
             &server,
             &bundle,
             "workbuddy_ai",
             &server.workbuddy_ai_home,
+            account.uid.as_deref(),
+            share_sessions,
         )
         .await?;
         Ok::<_, String>(bundle)
@@ -2730,7 +2902,7 @@ async fn sync_workbuddy_account_to_server(
     let attempt = async {
         validate_server(&server)?;
         let bundle = build_workbuddy_projection_bundle(account)?;
-        upload_and_verify_workbuddy_bundle(&server, &bundle).await?;
+        upload_and_verify_workbuddy_bundle(&server, &bundle, account.uid.as_deref()).await?;
         Ok::<_, String>(bundle)
     }
     .await;

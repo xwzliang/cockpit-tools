@@ -32,8 +32,12 @@ pub enum SshCmd {
     SyncAntigravity { server_id: String },
     /// Sync current WorkBuddy account to a specific server
     SyncWorkbuddy { server_id: String },
-    /// Sync current WorkBuddy AI account to a specific server
-    SyncWorkbuddyAi { server_id: String },
+    /// Sync current (or specified) WorkBuddy AI account to a specific server
+    SyncWorkbuddyAi {
+        server_id: String,
+        #[arg(long)]
+        account_id: Option<String>,
+    },
     /// Refresh synced Codex credentials on all servers
     RefreshCodex,
     /// Refresh synced Antigravity credentials (optional lead seconds)
@@ -202,19 +206,30 @@ pub async fn run(ctx: &CliContext, cmd: SshCmd) -> Result<(), CliError> {
                 .map_err(CliError::network)?;
             ctx.emit_ok("ssh.sync_workbuddy", &res)
         }
-        SshCmd::SyncWorkbuddyAi { server_id } => {
-            if let Some(val) = crate::ipc_client::maybe_forward(
-                ctx,
-                "ssh.sync_workbuddy_ai",
-                json!({ "server_id": server_id }),
-            )
-            .await?
-            {
-                return ctx.emit_ok("ssh.sync_workbuddy_ai", &val);
+        SshCmd::SyncWorkbuddyAi {
+            server_id,
+            account_id,
+        } => {
+            if account_id.is_none() {
+                if let Some(val) = crate::ipc_client::maybe_forward(
+                    ctx,
+                    "ssh.sync_workbuddy_ai",
+                    json!({ "server_id": server_id }),
+                )
+                .await?
+                {
+                    return ctx.emit_ok("ssh.sync_workbuddy_ai", &val);
+                }
             }
-            let res = ssh_server::sync_current_workbuddy_ai_account_to_server(Some(server_id))
-                .await
-                .map_err(CliError::network)?;
+            let res = if let Some(account_id) = account_id {
+                ssh_server::sync_workbuddy_ai_account_to_server_by_id(server_id, account_id)
+                    .await
+                    .map_err(CliError::network)?
+            } else {
+                ssh_server::sync_current_workbuddy_ai_account_to_server(Some(server_id))
+                    .await
+                    .map_err(CliError::network)?
+            };
             ctx.emit_ok("ssh.sync_workbuddy_ai", &res)
         }
         SshCmd::RefreshCodex => {
