@@ -12,8 +12,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::commands::{
-    account::AccountCmd, config::ConfigCmd, daemon::DaemonCmd, instance::InstanceCmd,
-    logs::LogsCmd, system::SystemCmd,
+    account::AccountCmd,
+    backup::BackupCmd,
+    codex_suite::{AutoResumeCmd, LocalAccessCmd, PelicanCmd, QueueCmd, SessionCmd, WakeupCmd},
+    config::ConfigCmd,
+    daemon::DaemonCmd,
+    group::GroupCmd,
+    instance::InstanceCmd,
+    logs::LogsCmd,
+    ssh::SshCmd,
+    system::SystemCmd,
 };
 use crate::output::{CliContext, CliError, ExitCode, OutputFormat};
 
@@ -114,6 +122,51 @@ pub enum Commands {
     Daemon {
         #[command(subcommand)]
         action: DaemonCmd,
+    },
+    /// Manage SSH servers and remote account sync
+    Ssh {
+        #[command(subcommand)]
+        action: SshCmd,
+    },
+    /// Inspect or replace model group settings
+    Group {
+        #[command(subcommand)]
+        action: GroupCmd,
+    },
+    /// Local backup storage and WebDAV remote backups
+    Backup {
+        #[command(subcommand)]
+        action: BackupCmd,
+    },
+    /// Manage Codex local-access API gateway, keys, stats, and sidecar
+    LocalAccess {
+        #[command(subcommand)]
+        action: LocalAccessCmd,
+    },
+    /// Manage the Codex task queue
+    Queue {
+        #[command(subcommand)]
+        action: QueueCmd,
+    },
+    /// Inspect and configure Codex auto-resume
+    AutoResume {
+        #[command(subcommand)]
+        action: AutoResumeCmd,
+    },
+    /// Manage Codex Pelican batches and artifacts
+    Pelican {
+        #[command(subcommand)]
+        action: PelicanCmd,
+    },
+    /// Inspect Codex sessions and session trash across instances
+    Session {
+        #[command(subcommand)]
+        action: SessionCmd,
+    },
+    /// Inspect wakeup status and run history (Codex & Antigravity)
+    Wakeup {
+        #[command(subcommand)]
+        action: WakeupCmd,
     },
     /// Inspect and update all 186 UserConfig fields and auxiliary settings stores
     Config {
@@ -481,6 +534,30 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
         Some(Commands::Account { action }) => ("account", commands::account::run(ctx, action).await),
         Some(Commands::Instance { action }) => ("instance", commands::instance::run(ctx, action)),
         Some(Commands::Daemon { action }) => ("daemon", commands::daemon::run(ctx, action).await),
+        Some(Commands::Ssh { action }) => ("ssh", commands::ssh::run(ctx, action).await),
+        Some(Commands::Group { action }) => ("group", commands::group::run(ctx, action)),
+        Some(Commands::Backup { action }) => ("backup", commands::backup::run(ctx, action).await),
+        Some(Commands::LocalAccess { action }) => (
+            "local-access",
+            commands::codex_suite::run_local_access(ctx, action).await,
+        ),
+        Some(Commands::Queue { action }) => {
+            ("queue", commands::codex_suite::run_queue(ctx, action).await)
+        }
+        Some(Commands::AutoResume { action }) => (
+            "auto-resume",
+            commands::codex_suite::run_auto_resume(ctx, action).await,
+        ),
+        Some(Commands::Pelican { action }) => (
+            "pelican",
+            commands::codex_suite::run_pelican(ctx, action).await,
+        ),
+        Some(Commands::Session { action }) => {
+            ("session", commands::codex_suite::run_session(ctx, action))
+        }
+        Some(Commands::Wakeup { action }) => {
+            ("wakeup", commands::codex_suite::run_wakeup(ctx, action))
+        }
         Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action)),
         Some(Commands::Logs { action }) => ("logs", commands::logs::run(ctx, action)),
         Some(Commands::System { action }) => ("system", commands::system::run(ctx, action)),

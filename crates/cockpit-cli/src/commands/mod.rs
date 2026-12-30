@@ -1,8 +1,12 @@
 pub mod account;
+pub mod backup;
+pub mod codex_suite;
 pub mod config;
 pub mod daemon;
+pub mod group;
 pub mod instance;
 pub mod logs;
 pub mod manual;
+pub mod ssh;
 pub mod status;
 pub mod system;
