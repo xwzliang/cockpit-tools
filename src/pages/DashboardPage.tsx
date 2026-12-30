@@ -14,6 +14,7 @@ import { useQoderAccountStore } from '../stores/useQoderAccountStore';
 import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
 import { useTraeAccountStore } from '../stores/useTraeAccountStore';
 import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
+import { useWorkbuddyAiAccountStore } from '../stores/useWorkbuddyAiAccountStore';
 import { useZedAccountStore } from '../stores/useZedAccountStore';
 import { useSponsorStore } from '../stores/useSponsorStore';
 import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
@@ -291,6 +292,7 @@ function getZedRecommendationScore(account: ZedAccount): { remainingPercent: num
 
 interface DashboardCardCollapseState {
   workbuddy: boolean;
+  workbuddy_ai: boolean;
 }
 
 type DashboardEntryId = PlatformLayoutEntryId | ApiRelayLayoutEntryId;
@@ -325,6 +327,7 @@ export function DashboardPage({
   const [tagModalState, setTagModalState] = React.useState<{ accountId: string; platform: PlatformId | 'codebuddy_cn'; tags: string[] } | null>(null);
   const [dashboardCardCollapse, setDashboardCardCollapse] = React.useState<DashboardCardCollapseState>({
     workbuddy: false,
+    workbuddy_ai: false,
   });
 
   const toggleDashboardCardCollapse = useCallback((platform: keyof DashboardCardCollapseState) => {
@@ -380,6 +383,9 @@ export function DashboardPage({
           break;
         case 'workbuddy':
           await useWorkbuddyAccountStore.getState().updateAccountTags(accountId, newTags);
+          break;
+        case 'workbuddy_ai':
+          await useWorkbuddyAiAccountStore.getState().updateAccountTags(accountId, newTags);
           break;
         case 'zed':
           await useZedAccountStore.getState().updateAccountTags(accountId, newTags);
@@ -625,6 +631,13 @@ export function DashboardPage({
   } = useWorkbuddyAccountStore();
 
   const {
+    accounts: workbuddyAiAccounts,
+    currentAccountId: workbuddyAiCurrentId,
+    fetchAccounts: fetchWorkbuddyAiAccounts,
+    switchAccount: switchWorkbuddyAiAccount,
+  } = useWorkbuddyAiAccountStore();
+
+  const {
     accounts: zedAccounts,
     currentAccountId: zedCurrentId,
     fetchAccounts: fetchZedAccounts,
@@ -684,6 +697,7 @@ export function DashboardPage({
       fetchZcodeAccounts,
       fetchTraeAccounts,
       fetchWorkbuddyAccounts,
+      fetchWorkbuddyAiAccounts,
     ];
 
     const loadDeferredPlatforms = () => {
@@ -763,7 +777,8 @@ export function DashboardPage({
         qoderAccounts.length +
         zcodeAccounts.length +
         traeAccounts.length +
-        workbuddyAccounts.length,
+        workbuddyAccounts.length +
+        workbuddyAiAccounts.length,
       antigravity: agAccounts.length,
       codex: codexAccounts.length,
       claude: claudeAccounts.length,
@@ -781,8 +796,9 @@ export function DashboardPage({
       trae_cn: traeAccountsByPlatform.trae_cn.length,
       trae_solo_cn: traeAccountsByPlatform.trae_solo_cn.length,
       workbuddy: workbuddyAccounts.length,
+      workbuddy_ai: workbuddyAiAccounts.length,
     };
-  }, [agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, zcodeAccounts, traeAccounts, traeAccountsByPlatform, workbuddyAccounts]);
+  }, [agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, zcodeAccounts, traeAccounts, traeAccountsByPlatform, workbuddyAccounts, workbuddyAiAccounts]);
 
   const dashboardAvailableTags = useMemo(() => {
     const tagSet = new Set<string>();
@@ -801,6 +817,7 @@ export function DashboardPage({
       ...zcodeAccounts,
       ...traeAccounts,
       ...workbuddyAccounts,
+      ...workbuddyAiAccounts,
     ];
     for (const acc of allAccounts) {
       if (acc.tags) {
@@ -810,7 +827,7 @@ export function DashboardPage({
       }
     }
     return Array.from(tagSet).sort((a, b) => a.localeCompare(b));
-  }, [agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, zcodeAccounts, traeAccounts, workbuddyAccounts]);
+  }, [agAccounts, codexAccounts, claudeAccounts, zedAccounts, githubCopilotAccounts, windsurfAccounts, kiroAccounts, cursorAccounts, grokAccounts, codebuddyAccounts, codebuddyCnAccounts, qoderAccounts, zcodeAccounts, traeAccounts, workbuddyAccounts, workbuddyAiAccounts]);
 
 
   // Refresh States
@@ -842,6 +859,7 @@ export function DashboardPage({
     zcode: boolean;
     trae: boolean;
     workbuddy: boolean;
+    workbuddyAi: boolean;
   }>({
     ag: false,
     codex: false,
@@ -857,6 +875,7 @@ export function DashboardPage({
     zcode: false,
     trae: false,
     workbuddy: false,
+    workbuddyAi: false,
   });
 
   // Refresh Handlers
@@ -1427,6 +1446,22 @@ export function DashboardPage({
     }
   };
 
+  const handleRefreshWorkbuddyAi = async (accountId: string) => {
+    if (refreshing.has(accountId)) return;
+    setRefreshing((prev) => new Set(prev).add(accountId));
+    try {
+      await useWorkbuddyAiAccountStore.getState().refreshToken(accountId);
+    } catch (error) {
+      console.error('Refresh failed:', error);
+    } finally {
+      setRefreshing((prev) => {
+        const next = new Set(prev);
+        next.delete(accountId);
+        return next;
+      });
+    }
+  };
+
   const handleRefreshCodebuddyCard = async () => {
     if (cardRefreshing.codebuddy) return;
     setCardRefreshing((prev) => ({ ...prev, codebuddy: true }));
@@ -1521,6 +1556,21 @@ export function DashboardPage({
     }
   };
 
+  const handleRefreshWorkbuddyAiCard = async () => {
+    if (cardRefreshing.workbuddyAi) return;
+    setCardRefreshing((prev) => ({ ...prev, workbuddyAi: true }));
+    const idsToRefresh = Array.from(new Set([workbuddyAiCurrent?.id, workbuddyAiRecommended?.id].filter(Boolean))) as string[];
+    try {
+      for (const id of idsToRefresh) {
+        await useWorkbuddyAiAccountStore.getState().refreshToken(id);
+      }
+    } catch (error) {
+      console.error('Card refresh failed:', error);
+    } finally {
+      setCardRefreshing((prev) => ({ ...prev, workbuddyAi: false }));
+    }
+  };
+
   const handleSwitchCodebuddy = async (accountId: string) => {
     if (switching.has(accountId)) return;
     setSwitching((prev) => new Set(prev).add(accountId));
@@ -1608,6 +1658,22 @@ export function DashboardPage({
     setSwitching((prev) => new Set(prev).add(accountId));
     try {
       await switchWorkbuddyAccount(accountId);
+    } catch (error) {
+      console.error('Switch failed:', error);
+    } finally {
+      setSwitching((prev) => {
+        const next = new Set(prev);
+        next.delete(accountId);
+        return next;
+      });
+    }
+  };
+
+  const handleSwitchWorkbuddyAi = async (accountId: string) => {
+    if (switching.has(accountId)) return;
+    setSwitching((prev) => new Set(prev).add(accountId));
+    try {
+      await switchWorkbuddyAiAccount(accountId);
     } catch (error) {
       console.error('Switch failed:', error);
     } finally {
@@ -1782,6 +1848,11 @@ export function DashboardPage({
   const workbuddyCurrent = useMemo(
     () => resolveDashboardCurrentAccount(workbuddyAccounts, workbuddyCurrentId),
     [workbuddyAccounts, workbuddyCurrentId],
+  );
+
+  const workbuddyAiCurrent = useMemo(
+    () => resolveDashboardCurrentAccount(workbuddyAiAccounts, workbuddyAiCurrentId),
+    [workbuddyAiAccounts, workbuddyAiCurrentId],
   );
 
   const zedCurrent = useMemo(
@@ -2123,6 +2194,39 @@ export function DashboardPage({
       return candidateScore.freshness > bestScore.freshness ? candidate : best;
     });
   }, [workbuddyAccounts, workbuddyCurrent?.id]);
+
+  const workbuddyAiRecommended = useMemo(() => {
+    if (workbuddyAiAccounts.length <= 1) return null;
+    const currentId = workbuddyAiCurrent?.id;
+    const others = workbuddyAiAccounts.filter((a) => a.id !== currentId);
+    if (others.length === 0) return null;
+
+    const getScore = (account: WorkbuddyAccount) => {
+      const model = getWorkbuddyOfficialQuotaModel(account);
+      const baseResources = model.resources.filter((r) => r.total > 0 || r.remain > 0);
+      let avgRemainPercent = -1;
+      if (baseResources.length > 0) {
+        const totalRemainPercent = baseResources.reduce((sum, r) => {
+          const pct = r.remainPercent ?? (r.total > 0 ? Math.max(0, (r.remain / r.total) * 100) : 0);
+          return sum + pct;
+        }, 0);
+        avgRemainPercent = totalRemainPercent / baseResources.length;
+      }
+      return {
+        remaining: avgRemainPercent,
+        freshness: account.last_used || account.created_at || 0,
+      };
+    };
+
+    return others.reduce((best, candidate) => {
+      const bestScore = getScore(best);
+      const candidateScore = getScore(candidate);
+      if (candidateScore.remaining !== bestScore.remaining) {
+        return candidateScore.remaining > bestScore.remaining ? candidate : best;
+      }
+      return candidateScore.freshness > bestScore.freshness ? candidate : best;
+    });
+  }, [workbuddyAiAccounts, workbuddyAiCurrent?.id]);
 
   const zedRecommended = useMemo(() => {
     if (zedAccounts.length <= 1) return null;
@@ -2760,6 +2864,20 @@ export function DashboardPage({
     });
   };
 
+  const renderWorkbuddyAiAccountContent = (account: WorkbuddyAccount | null) => {
+    if (!account) return <div className="empty-slot">{t('dashboard.noAccount', '无账号')}</div>;
+
+    const presentation = buildWorkbuddyAccountPresentation(account, t);
+    return renderUnifiedAccountCard({
+      presentation,
+      onRefresh: () => handleRefreshWorkbuddyAi(account.id),
+      onSwitch: () => handleSwitchWorkbuddyAi(account.id),
+      isRefreshing: refreshing.has(account.id),
+      isSwitching: switching.has(account.id),
+      onEditTags: () => setTagModalState({ accountId: account.id, platform: 'workbuddy_ai', tags: account.tags || [] }),
+    });
+  };
+
   const renderAccountList = <T extends { id: string },>(
     accounts: T[],
     renderAccount: (account: T) => React.ReactNode,
@@ -2852,6 +2970,12 @@ export function DashboardPage({
           renderWorkbuddyAccountContent,
           workbuddyCurrentId,
         );
+      case 'workbuddy_ai':
+        return renderAccountList(
+          workbuddyAiAccounts,
+          renderWorkbuddyAiAccountContent,
+          workbuddyAiCurrentId,
+        );
       default:
         return null;
     }
@@ -2878,7 +3002,7 @@ export function DashboardPage({
     trae_cn: stats.trae_cn,
     trae_solo_cn: stats.trae_solo_cn,
     workbuddy: stats.workbuddy,
-    workbuddy_ai: 0,
+    workbuddy_ai: stats.workbuddy_ai,
   };
 
   const entryCounts = useMemo(() => {
@@ -3356,36 +3480,39 @@ export function DashboardPage({
       );
     }
 
-    if (platformId === 'workbuddy') {
-      const workbuddyCollapsed = dashboardCardCollapse.workbuddy;
+    if (platformId === 'workbuddy' || platformId === 'workbuddy_ai') {
+      const isAi = platformId === 'workbuddy_ai';
+      const cardCollapsed = dashboardCardCollapse[platformId];
+      const isCardRefreshing = isAi ? cardRefreshing.workbuddyAi : cardRefreshing.workbuddy;
+      const handleCardRefresh = isAi ? handleRefreshWorkbuddyAiCard : handleRefreshWorkbuddyCard;
       return (
         <div
-          className={`main-card windsurf-card main-card-collapsible ${workbuddyCollapsed ? 'main-card-collapsed' : ''}`}
+          className={`main-card windsurf-card main-card-collapsible ${cardCollapsed ? 'main-card-collapsed' : ''}`}
           key={platformId}
         >
           <div className="main-card-header">
             <div className="header-title">
-              <WorkbuddyIcon style={{ width: 18, height: 18 }} />
+              {isAi ? renderPlatformIcon(platformId, 18) : <WorkbuddyIcon style={{ width: 18, height: 18 }} />}
               <h3>{getPlatformLabel(platformId, t)}</h3>
             </div>
             <div className="header-action-group">
               <button
                 className="header-action-btn"
-                onClick={handleRefreshWorkbuddyCard}
-                disabled={cardRefreshing.workbuddy}
+                onClick={handleCardRefresh}
+                disabled={isCardRefreshing}
                 title={t('common.refresh', '刷新')}
               >
-                <RotateCw size={14} className={cardRefreshing.workbuddy ? 'loading-spinner' : ''} />
+                <RotateCw size={14} className={isCardRefreshing ? 'loading-spinner' : ''} />
                 <span>{t('common.refresh', '刷新')}</span>
               </button>
               {renderHideCardButton(platformId)}
               <button
                 className="header-action-btn header-collapse-btn"
-                onClick={() => toggleDashboardCardCollapse('workbuddy')}
-                title={workbuddyCollapsed ? t('common.expand', '展开') : t('common.collapse', '收起')}
-                aria-label={workbuddyCollapsed ? t('common.expand', '展开') : t('common.collapse', '收起')}
+                onClick={() => toggleDashboardCardCollapse(platformId)}
+                title={cardCollapsed ? t('common.expand', '展开') : t('common.collapse', '收起')}
+                aria-label={cardCollapsed ? t('common.expand', '展开') : t('common.collapse', '收起')}
               >
-                <ChevronDown size={14} className={`collapse-arrow ${workbuddyCollapsed ? 'collapsed' : ''}`} />
+                <ChevronDown size={14} className={`collapse-arrow ${cardCollapsed ? 'collapsed' : ''}`} />
               </button>
             </div>
           </div>

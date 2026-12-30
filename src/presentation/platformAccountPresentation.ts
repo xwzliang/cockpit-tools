@@ -1202,7 +1202,31 @@ export function buildWorkbuddyAccountPresentation(
   account: WorkbuddyAccount,
   t: Translate,
 ): UnifiedAccountPresentation {
-  const planLabel = getWorkbuddyPlanBadge(account);
+  const userResourceData = (
+    (account.quota_raw as Record<string, unknown> | undefined)?.userResource as
+      | Record<string, unknown>
+      | undefined
+  )?.data as Record<string, unknown> | undefined;
+  const resourceSummary = userResourceData?.resourceSummary as
+    | Record<string, unknown>
+    | undefined;
+  const subName =
+    typeof resourceSummary?.SubscriptionPackageName === "string" &&
+    resourceSummary.SubscriptionPackageName.trim()
+      ? resourceSummary.SubscriptionPackageName.trim().toUpperCase()
+      : null;
+  const summaryBadge =
+    subName ??
+    (resourceSummary?.IsPaidUser === true
+      ? "PRO"
+      : resourceSummary?.IsPaidUser === false
+        ? "FREE"
+        : null);
+  const rawPlanLabel = getWorkbuddyPlanBadge(account);
+  const planLabel =
+    rawPlanLabel && rawPlanLabel !== "UNKNOWN"
+      ? rawPlanLabel
+      : (summaryBadge ?? rawPlanLabel);
   const usage = getWorkbuddyUsage(account);
   const model = getWorkbuddyOfficialQuotaModel(account);
   const quotaItems: UnifiedQuotaMetric[] = [];
