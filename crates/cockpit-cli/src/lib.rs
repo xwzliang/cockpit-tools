@@ -1,6 +1,7 @@
 pub mod cli_host;
 pub mod commands;
 pub mod config_registry;
+pub mod ipc_client;
 pub mod output;
 pub mod platform;
 
@@ -11,7 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::commands::{
-    account::AccountCmd, config::ConfigCmd, instance::InstanceCmd, logs::LogsCmd, system::SystemCmd,
+    account::AccountCmd, config::ConfigCmd, daemon::DaemonCmd, instance::InstanceCmd,
+    logs::LogsCmd, system::SystemCmd,
 };
 use crate::output::{CliContext, CliError, ExitCode, OutputFormat};
 
@@ -107,6 +109,11 @@ pub enum Commands {
     Instance {
         #[command(subcommand)]
         action: InstanceCmd,
+    },
+    /// Manage the headless background daemon, IPC events, and OS service unit
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
     },
     /// Inspect and update all 186 UserConfig fields and auxiliary settings stores
     Config {
@@ -473,6 +480,7 @@ async fn dispatch(ctx: &CliContext, command: Option<Commands>) -> (&'static str,
         Some(Commands::Status { compact }) => ("status", commands::status::run(ctx, compact)),
         Some(Commands::Account { action }) => ("account", commands::account::run(ctx, action).await),
         Some(Commands::Instance { action }) => ("instance", commands::instance::run(ctx, action)),
+        Some(Commands::Daemon { action }) => ("daemon", commands::daemon::run(ctx, action).await),
         Some(Commands::Config { action }) => ("config", commands::config::run(ctx, action)),
         Some(Commands::Logs { action }) => ("logs", commands::logs::run(ctx, action)),
         Some(Commands::System { action }) => ("system", commands::system::run(ctx, action)),
