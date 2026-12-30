@@ -1750,7 +1750,7 @@ export function useSettingsPageController() {
       setTraeLaunchCandidatesTarget('trae');
       setTraeLaunchCandidates([]);
       setWorkbuddyAppPath(config.workbuddy_app_path || '');
-      setWorkbuddyShareSessionsOnSwitch(config.workbuddy_share_sessions_on_switch ?? false);
+      setWorkbuddyShareSessionsOnSwitch(config.workbuddy_share_sessions_on_switch ?? true);
       setZedAppPath(config.zed_app_path || '');
       setCodebuddyAutoRefresh(String(config.codebuddy_auto_refresh_minutes ?? 10));
       setCodebuddyCnAutoRefresh(String(config.codebuddy_cn_auto_refresh_minutes ?? 10));

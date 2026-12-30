@@ -2576,7 +2576,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     <label className="qs-switch">
                       <input
                         type="checkbox"
-                        checked={config.workbuddy_share_sessions_on_switch ?? false}
+                        checked={config.workbuddy_share_sessions_on_switch ?? true}
                         onChange={(event) =>
                           saveConfig({
                             workbuddy_share_sessions_on_switch: event.target.checked,

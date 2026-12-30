@@ -106,6 +106,18 @@ pub enum AccountCmd {
         /// Target platform (`workbuddy` or `codebuddy-cn`)
         to: String,
     },
+    /// Merge local WorkBuddy sessions from explicit source UID(s) into a target UID
+    MergeWorkbuddySessions {
+        /// Source account UIDs (comma-separated or multiple args)
+        #[arg(required = true)]
+        source_uids: Vec<String>,
+        /// Target account UID
+        #[arg(long)]
+        target: String,
+        /// Optional WorkBuddy runtime/config directory override
+        #[arg(long)]
+        runtime_dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1096,6 +1108,54 @@ pub async fn run(ctx: &CliContext, cmd: AccountCmd) -> Result<(), CliError> {
                 &json!({ "from": src.as_str(), "to": dst.as_str(), "synced": synced }),
             )
         }
+        AccountCmd::MergeWorkbuddySessions {
+            source_uids,
+            target,
+            runtime_dir,
+        } => {
+            let expanded_sources: Vec<String> = source_uids
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let dir = match runtime_dir {
+                Some(path) => std::path::PathBuf::from(path),
+                None => cockpit_core::modules::workbuddy_instance::get_default_workbuddy_config_dir()
+                    .map_err(CliError::general)?,
+            };
+            if ctx.dry_run {
+                return ctx.emit_ok(
+                    "account.merge_workbuddy_sessions",
+                    &json!({
+                        "dry_run": true,
+                        "runtime_dir": dir.display().to_string(),
+                        "source_uids": expanded_sources,
+                        "target": target,
+                    }),
+                );
+            }
+            let refs: Vec<&str> = expanded_sources.iter().map(String::as_str).collect();
+            let report = cockpit_core::modules::workbuddy_session_transfer::merge_sessions_into_target(
+                &dir,
+                &refs,
+                &target,
+            )
+            .map_err(CliError::general)?;
+            ctx.emit_ok(
+                "account.merge_workbuddy_sessions",
+                &json!({
+                    "runtime_dir": dir.display().to_string(),
+                    "target": target,
+                    "source_uids": expanded_sources,
+                    "added_conversations": report.added_conversations,
+                    "replaced_conversations": report.replaced_conversations,
+                    "scanned_workspaces": report.scanned_workspaces,
+                    "updated_session_rows": report.updated_session_rows,
+                }),
+            )
+        }
     }
 }
 
@@ -1317,6 +1377,29 @@ async fn run_checkin(
         }
         PlatformId::CodebuddyCn => {
             let acc = codebuddy_cn_account::load_account(account_id)
+                .ok_or_else(|| format!("Account `{account_id}` not found"))?;
+            if claim {
+                let res = cockpit_core::modules::codebuddy_cn_oauth::perform_checkin(
+                    &acc.access_token,
+                    acc.uid.as_deref(),
+                    acc.enterprise_id.as_deref(),
+                    acc.domain.as_deref(),
+                )
+                .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            } else {
+                let res = cockpit_core::modules::codebuddy_cn_oauth::get_checkin_status(
+                    &acc.access_token,
+                    acc.uid.as_deref(),
+                    acc.enterprise_id.as_deref(),
+                    acc.domain.as_deref(),
+                )
+                .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+        }
+        PlatformId::Workbuddy => {
+            let acc = workbuddy_account::load_account(account_id)
                 .ok_or_else(|| format!("Account `{account_id}` not found"))?;
             if claim {
                 let res = cockpit_core::modules::codebuddy_cn_oauth::perform_checkin(

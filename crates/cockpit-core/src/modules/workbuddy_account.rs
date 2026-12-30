@@ -1581,19 +1581,8 @@ fn sync_root_token_fields(session: &mut serde_json::Map<String, Value>, account:
     }
 }
 
-pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayload>, String> {
-    let auth_file = match get_default_workbuddy_auth_file_path() {
-        Some(path) => path,
-        None => return Ok(None),
-    };
-    if !auth_file.exists() || workbuddy_logout_marker_path(&auth_file).exists() {
-        return Ok(None);
-    }
-
-    let secret = fs::read_to_string(&auth_file)
-        .map_err(|e| format!("读取本机 WorkBuddy 登录信息失败: {}", e))?;
-
-    let parsed_json = serde_json::from_str::<Value>(&secret)
+fn parse_local_auth_secret(secret: &str) -> Result<WorkbuddyOAuthCompletePayload, String> {
+    let parsed_json = serde_json::from_str::<Value>(secret)
         .ok()
         .map(|raw| {
             if contains_encrypted_wrapper(&raw) {
@@ -1629,8 +1618,52 @@ pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayloa
         return Err("本地 WorkBuddy 登录信息解析失败: access token 为空".to_string());
     };
 
-    let payload = build_local_import_payload(access_token, parsed_json, uid_from_token);
-    Ok(Some(payload))
+    Ok(build_local_import_payload(
+        access_token,
+        parsed_json,
+        uid_from_token,
+    ))
+}
+
+/// 切号迁移专用：忽略 `.logged-out` 标记，从旧认证文件读取上一账号身份。
+/// 登出只代表凭据失效，不代表本地会话数据失效，因此迁移场景允许读取旧身份。
+pub fn import_switch_source_from_auth_file(
+    auth_file: &Path,
+) -> Result<Option<WorkbuddyOAuthCompletePayload>, String> {
+    if !auth_file.exists() {
+        return Ok(None);
+    }
+    let secret = fs::read_to_string(auth_file)
+        .map_err(|error| format!("读取本机 WorkBuddy 登录信息失败: {}", error))?;
+    parse_local_auth_secret(&secret).map(Some)
+}
+
+/// 官方客户端在切号时会把切号前的登录态留存为 `workbuddy-desktop.info.bak`。
+/// 被踢号后主认证文件可能已被新账号覆盖或带登出标记，从备份只读身份用于迁移。
+pub fn import_switch_source_from_backup_auth_file(
+    auth_file: &Path,
+) -> Result<Option<WorkbuddyOAuthCompletePayload>, String> {
+    let backup = auth_file.with_extension("info.bak");
+    if !backup.exists() {
+        return Ok(None);
+    }
+    let secret = fs::read_to_string(&backup)
+        .map_err(|error| format!("读取本机 WorkBuddy 登录备份失败: {}", error))?;
+    parse_local_auth_secret(&secret).map(Some)
+}
+
+pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayload>, String> {
+    let auth_file = match get_default_workbuddy_auth_file_path() {
+        Some(path) => path,
+        None => return Ok(None),
+    };
+    if !auth_file.exists() || workbuddy_logout_marker_path(&auth_file).exists() {
+        return Ok(None);
+    }
+
+    let secret = fs::read_to_string(&auth_file)
+        .map_err(|e| format!("读取本机 WorkBuddy 登录信息失败: {}", e))?;
+    parse_local_auth_secret(&secret).map(Some)
 }
 
 fn verify_written_login(
@@ -2028,5 +2061,67 @@ mod client_auth_session_tests {
         assert!(!contains_encrypted_wrapper(&json!({
             "auth": { "accessToken": "plaintext-current-build" }
         })));
+    }
+
+    #[test]
+    fn reads_previous_identity_even_with_logout_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "cockpit-workbuddy-switch-source-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let auth_file = dir.join(WORKBUDDY_AUTH_FILE_NAME);
+        let claims = json!({ "sub": "previous-uid" });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{}.c2lnbmF0dXJl", encoded);
+        let session = json!({
+            "accessToken": token,
+            "account": { "uid": "previous-uid" }
+        });
+        fs::write(&auth_file, serde_json::to_string(&session).unwrap()).unwrap();
+        fs::write(dir.join("workbuddy-desktop.info.logged-out"), b"logged out").unwrap();
+
+        let imported = import_switch_source_from_auth_file(&auth_file)
+            .unwrap()
+            .expect("logout marker must not block migration source read");
+        assert_eq!(imported.uid.as_deref(), Some("previous-uid"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_kicked_account_identity_from_official_backup_auth_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "cockpit-workbuddy-bak-source-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let auth_file = dir.join(WORKBUDDY_AUTH_FILE_NAME);
+        let live_session = json!({
+            "account": { "uid": "new-account" },
+            "auth": { "accessToken": "test-new" }
+        });
+        fs::write(&auth_file, live_session.to_string()).unwrap();
+
+        let backup_file = auth_file.with_extension("info.bak");
+        let claims = json!({ "sub": "kicked-uid" });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{}.c2lnbmF0dXJl", encoded);
+        let bak_session = json!({
+            "accessToken": token,
+            "account": { "uid": "kicked-uid" }
+        });
+        fs::write(&backup_file, bak_session.to_string()).unwrap();
+
+        let kicked = import_switch_source_from_backup_auth_file(&auth_file)
+            .unwrap()
+            .expect("backup auth file must provide migration source");
+        assert_eq!(kicked.uid.as_deref(), Some("kicked-uid"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
