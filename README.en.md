@@ -53,6 +53,12 @@ Run the following script to automatically check and install missing build depend
 ./scripts/build-install-macos.sh
 ```
 
+To free disk space by removing Cargo build artifacts (`target/`) without building or installing:
+
+```bash
+./scripts/build-install-macos.sh --clean
+```
+
 **Optional Environment Variables**:
 - `SKIP_INSTALL=1 ./scripts/build-install-macos.sh`: Build only, skip installation.
 - `INSTALL_DIR="$HOME/Applications" ./scripts/build-install-macos.sh`: Custom installation directory (default: `/Applications`).

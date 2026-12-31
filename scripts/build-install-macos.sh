@@ -157,10 +157,41 @@ available_build_space_kib() {
   printf '%s\n' "$available"
 }
 
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/build-install-macos.sh [OPTIONS]
+
+Options:
+  --clean     Clean Cargo build artifacts (target/) without building or installing
+  -h, --help  Show this help message and exit
+EOF
+}
+
 cleanup_build_artifacts() {
-  log "Less than $MIN_BUILD_SPACE_MIB MiB available; removing Cargo debug, incremental, and release artifacts"
+  local reason="${1:-Less than $MIN_BUILD_SPACE_MIB MiB available; removing Cargo debug, incremental, and release artifacts}"
+  log "$reason"
   # Clean generated output only. Installed applications and source files remain intact.
   cargo clean --target-dir "$REPO_ROOT/target"
+}
+
+run_clean_only() {
+  local available_kib=""
+  if available_kib="$(available_build_space_kib)"; then
+    log "Available space before cleanup: $((available_kib / 1024)) MiB"
+  fi
+
+  if have cargo; then
+    cleanup_build_artifacts "Removing Cargo debug, incremental, and release artifacts"
+  elif [[ -d "$REPO_ROOT/target" ]]; then
+    log "cargo not found; removing $REPO_ROOT/target directly"
+    rm -rf "$REPO_ROOT/target"
+  else
+    log "Nothing to clean: $REPO_ROOT/target does not exist"
+  fi
+
+  if available_kib="$(available_build_space_kib)"; then
+    log "Available space after cleanup: $((available_kib / 1024)) MiB"
+  fi
 }
 
 ensure_build_space() {
@@ -228,9 +259,32 @@ detect_signing_identity() {
   printf '%s\n' '-'
 }
 
+CLEAN_ONLY=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean)
+      CLEAN_ONLY=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Unknown argument: $1 (run with --help for usage)"
+      ;;
+  esac
+  shift
+done
+
 [[ "$(uname -s)" == "Darwin" ]] || die "This script only supports macOS."
 
 load_common_paths
+if [[ "$CLEAN_ONLY" == "1" ]]; then
+  cd "$REPO_ROOT"
+  run_clean_only
+  exit 0
+fi
+
 ensure_build_dependencies
 
 cd "$REPO_ROOT"

@@ -46,6 +46,12 @@
 ./scripts/build-install-macos.sh
 ```
 
+仅清理 Cargo 构建产物（`target/`）以释放磁盘空间，不执行构建或安装：
+
+```bash
+./scripts/build-install-macos.sh --clean
+```
+
 **可选环境变量**：
 - `SKIP_INSTALL=1 ./scripts/build-install-macos.sh`：仅构建应用，跳过安装步骤。
 - `INSTALL_DIR="$HOME/Applications" ./scripts/build-install-macos.sh`：自定义安装目录（默认为 `/Applications`）。
