@@ -2274,6 +2274,73 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     STANDARD.encode(bytes)
 }
 
+fn workbuddy_windows_relaunch_helper_ps() -> &'static str {
+    r#"param([int]$TargetSession, [string]$ExePath, [string]$WorkDir, [string]$ResultPath)
+$ErrorActionPreference = "Stop"
+$cs = @'
+using System;
+using System.Runtime.InteropServices;
+public static class CockpitWtsLaunch {
+  [DllImport("wtsapi32.dll", SetLastError = true)]
+  public static extern bool WTSQueryUserToken(uint SessionId, out IntPtr phToken);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr h);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  public static extern bool DuplicateTokenEx(IntPtr hExisting, uint access, IntPtr attr, int impLevel, int tokType, out IntPtr hNew);
+  [DllImport("userenv.dll", SetLastError = true)]
+  public static extern bool CreateEnvironmentBlock(out IntPtr env, IntPtr tok, bool inherit);
+  [DllImport("userenv.dll", SetLastError = true)]
+  public static extern bool DestroyEnvironmentBlock(IntPtr env);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFO {
+    public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool CreateProcessAsUser(
+    IntPtr hToken, string lpApp, string lpCmd, IntPtr lpPA, IntPtr lpTA,
+    bool inherit, uint dwFlags, IntPtr lpEnv, string lpDir,
+    ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  public static string Launch(uint sid, string exePath, string workDir) {
+    IntPtr userTok = IntPtr.Zero, dupTok = IntPtr.Zero, env = IntPtr.Zero;
+    try {
+      if (!WTSQueryUserToken(sid, out userTok)) return "WTSQueryUserToken_err=" + Marshal.GetLastWin32Error();
+      if (!DuplicateTokenEx(userTok, 0x02000000, IntPtr.Zero, 2, 1, out dupTok)) return "DuplicateTokenEx_err=" + Marshal.GetLastWin32Error();
+      CreateEnvironmentBlock(out env, dupTok, false);
+      STARTUPINFO si = new STARTUPINFO();
+      si.cb = Marshal.SizeOf(si);
+      si.lpDesktop = "winsta0\\default";
+      si.dwFlags = 1; // STARTF_USESHOWWINDOW
+      si.wShowWindow = 1; // SW_SHOWNORMAL
+      PROCESS_INFORMATION pi;
+      uint flags = env != IntPtr.Zero ? 0x00000400u : 0u; // CREATE_UNICODE_ENVIRONMENT
+      string cmd = "\"" + exePath + "\"";
+      if (!CreateProcessAsUser(dupTok, exePath, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, env, workDir, ref si, out pi))
+        return "CreateProcessAsUser_err=" + Marshal.GetLastWin32Error();
+      CloseHandle(pi.hProcess);
+      CloseHandle(pi.hThread);
+      return "OK pid=" + pi.dwProcessId;
+    } finally {
+      if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);
+      if (dupTok != IntPtr.Zero) CloseHandle(dupTok);
+      if (userTok != IntPtr.Zero) CloseHandle(userTok);
+    }
+  }
+}
+'@
+try {
+  Add-Type -TypeDefinition $cs
+  $res = [CockpitWtsLaunch]::Launch([uint32]$TargetSession, $ExePath, $WorkDir)
+  [IO.File]::WriteAllText($ResultPath, $res, (New-Object System.Text.UTF8Encoding($false)))
+} catch {
+  [IO.File]::WriteAllText($ResultPath, ("ERR=" + $_.Exception.Message), (New-Object System.Text.UTF8Encoding($false)))
+}
+"#
+}
+
 fn workbuddy_windows_remote_sync_ps() -> &'static str {
     r#"param($payload)
 $ErrorActionPreference = "Stop"
@@ -2586,31 +2653,106 @@ try {
 }
 
 $relaunched = $false
+$relaunchMethod = ""
+$relaunchSession = -1
+$relaunchError = ""
 if ($launcher -and (Test-Path $launcher)) {
   Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
   $launcherDir = Split-Path -Parent $launcher
   $sshSession = (Get-Process -Id $PID).SessionId
-  $exp = Get-Process -Name explorer -ErrorAction SilentlyContinue | Select-Object -First 1
+  $explorers = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending)
+  $exp = $explorers | Select-Object -First 1
   if ($sshSession -eq 0 -and $exp) {
-    $taskName = "CockpitToolsRelaunch_" + [guid]::NewGuid().ToString("N")
+    $targetSession = [int]$exp.SessionId
     try {
-      $expOwner = (Get-WmiObject Win32_Process -Filter ("ProcessId=" + $exp.Id) -ErrorAction SilentlyContinue).GetOwner()
-      $userId = if ($expOwner -and $expOwner.Domain) { "$($expOwner.Domain)\$($expOwner.User)" } else { (whoami) }
-      $action = New-ScheduledTaskAction -Execute $launcher -WorkingDirectory $launcherDir
-      $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive
-      Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
-      Start-ScheduledTask -TaskName $taskName
-      Start-Sleep -Seconds 2
-      $relaunched = $true
-    } finally {
-      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+      $quserOut = & "$env:SystemRoot\System32\quser.exe" 2>$null
+      if ($quserOut) {
+        foreach ($line in $quserOut) {
+          if ($line -match '\s+(\d+)\s+Active\b') {
+            $activeId = [int]$matches[1]
+            if ($explorers | Where-Object { $_.SessionId -eq $activeId }) {
+              $targetSession = $activeId
+              break
+            }
+          }
+        }
+      }
+    } catch {}
+    $relaunchSession = $targetSession
+    $helperSrc = [string]$payload.relaunch_helper
+    if ($helperSrc) {
+      $tmpHelper = Join-Path $env:TEMP ("wb_relaunch_" + [guid]::NewGuid().ToString("N") + ".ps1")
+      $tmpRes = Join-Path $env:TEMP ("wb_relaunch_" + [guid]::NewGuid().ToString("N") + ".txt")
+      $sysTaskName = "CockpitToolsRelaunch_" + [guid]::NewGuid().ToString("N")
+      try {
+        [IO.File]::WriteAllText($tmpHelper, $helperSrc, (New-Object System.Text.UTF8Encoding($false)))
+        $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $helperArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$tmpHelper`" -TargetSession $targetSession -ExePath `"$launcher`" -WorkDir `"$launcherDir`" -ResultPath `"$tmpRes`""
+        $sysAction = New-ScheduledTaskAction -Execute $psExe -Argument $helperArgs
+        $sysPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName $sysTaskName -Action $sysAction -Principal $sysPrincipal -Force | Out-Null
+        Start-ScheduledTask -TaskName $sysTaskName
+        for ($i = 0; $i -lt 16; $i++) {
+          Start-Sleep -Milliseconds 500
+          $started = @(Get-Process -Name $procNames -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $targetSession })
+          if ($started.Count -gt 0) {
+            $relaunched = $true
+            $relaunchMethod = "system_wts"
+            break
+          }
+          if ((Test-Path $tmpRes) -and ((Get-Content -Raw $tmpRes) -notmatch '^OK ')) {
+            break
+          }
+        }
+        if (-not $relaunched -and (Test-Path $tmpRes)) {
+          $relaunchError = (Get-Content -Raw $tmpRes).Trim()
+        }
+      } catch {
+        $relaunchError = $_.Exception.Message
+      } finally {
+        Unregister-ScheduledTask -TaskName $sysTaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        Remove-Item $tmpHelper, $tmpRes -Force -ErrorAction SilentlyContinue
+      }
+    }
+    if (-not $relaunched) {
+      $taskName = "CockpitToolsRelaunch_" + [guid]::NewGuid().ToString("N")
+      try {
+        $targetExp = ($explorers | Where-Object { $_.SessionId -eq $targetSession } | Select-Object -First 1)
+        if (-not $targetExp) { $targetExp = $exp }
+        $expOwner = (Get-WmiObject Win32_Process -Filter ("ProcessId=" + $targetExp.Id) -ErrorAction SilentlyContinue).GetOwner()
+        $whoamiExe = Join-Path $env:SystemRoot "System32\whoami.exe"
+        $userId = if ($expOwner -and $expOwner.Domain) { "$($expOwner.Domain)\$($expOwner.User)" } else { (& $whoamiExe).Trim() }
+        $action = New-ScheduledTaskAction -Execute $launcher -WorkingDirectory $launcherDir
+        $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive
+        Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+        Start-ScheduledTask -TaskName $taskName
+        for ($i = 0; $i -lt 12; $i++) {
+          Start-Sleep -Milliseconds 500
+          if (@(Get-Process -Name $procNames -ErrorAction SilentlyContinue).Count -gt 0) {
+            $relaunched = $true
+            $relaunchMethod = "interactive_task"
+            $relaunchError = ""
+            break
+          }
+        }
+        if (-not $relaunched) {
+          $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+          $relaunchError = "interactive_task_failed:" + $info.LastTaskResult
+        }
+      } catch {
+        if (-not $relaunchError) { $relaunchError = $_.Exception.Message }
+      } finally {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+      }
     }
   } else {
     Start-Process -FilePath $launcher -WorkingDirectory $launcherDir | Out-Null
     $relaunched = $true
+    $relaunchMethod = "direct"
+    $relaunchSession = [int]$sshSession
   }
 }
-Write-Output (@{ ok = $true; auth_file = $authFile; encrypted = $encryptedExisting; relaunched = $relaunched; remapped_sessions = $remappedSessions; remapped_spaces = $remappedSpaces } | ConvertTo-Json -Compress)"#
+Write-Output (@{ ok = $true; auth_file = $authFile; encrypted = $encryptedExisting; relaunched = $relaunched; relaunch_method = $relaunchMethod; relaunch_session = $relaunchSession; relaunch_error = $relaunchError; remapped_sessions = $remappedSessions; remapped_spaces = $remappedSpaces } | ConvertTo-Json -Compress)"#
 }
 
 async fn is_remote_windows(server: &SshServer) -> bool {
@@ -2653,6 +2795,7 @@ async fn upload_and_verify_workbuddy_bundle_for_edition(
             "target_uid": target_uid.unwrap_or(""),
             "share_sessions": share_sessions,
             "script": workbuddy_windows_remote_sync_ps(),
+            "relaunch_helper": workbuddy_windows_relaunch_helper_ps(),
         });
         let payload_json = serde_json::to_string(&payload)
             .map_err(|e| format!("Failed to serialize WorkBuddy SSH payload: {}", e))?;
@@ -2707,6 +2850,19 @@ async fn upload_and_verify_workbuddy_bundle_for_edition(
             "ssh_remote_workbuddy_verify_failed: unexpected response: {}",
             sanitize_error(last_line)
         ));
+    }
+    if parsed.get("relaunched").and_then(serde_json::Value::as_bool) == Some(false) {
+        let relaunch_error = parsed
+            .get("relaunch_error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !relaunch_error.is_empty() {
+            logger::log_warn(&format!(
+                "[WorkBuddy SSH] Remote auth synced, but relaunch failed: host={}, error={}",
+                server.host,
+                sanitize_error(relaunch_error)
+            ));
+        }
     }
     Ok(())
 }
