@@ -38,7 +38,7 @@ pub fn default_config() -> WorkbuddyAutoCheckinConfig {
     WorkbuddyAutoCheckinConfig {
         enabled: true,
         start_time: "06:00".to_string(),
-        end_time: "12:00".to_string(),
+        end_time: "10:00".to_string(),
         last_checked_date: None,
         account_schedules: None,
     }
@@ -680,7 +680,7 @@ mod tests {
         let cfg = default_config();
         assert!(cfg.enabled);
         assert_eq!(cfg.start_time, "06:00");
-        assert_eq!(cfg.end_time, "12:00");
+        assert_eq!(cfg.end_time, "10:00");
     }
 
     #[test]

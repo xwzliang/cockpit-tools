@@ -8,7 +8,7 @@ import type {
 export const DEFAULT_WORKBUDDY_AI_AUTO_CHECKIN_CONFIG: WorkbuddyAutoCheckinConfig = {
   enabled: true,
   startTime: '06:00',
-  endTime: '12:00',
+  endTime: '10:00',
 };
 
 const CONFIG_KEY = 'agtools.workbuddy_ai.auto_checkin_config';
@@ -65,7 +65,7 @@ export function getWorkbuddyAiAutoCheckinConfig(): WorkbuddyAutoCheckinConfig {
     const config: WorkbuddyAutoCheckinConfig = {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       startTime: isValidTime(parsed.startTime) ? parsed.startTime : '06:00',
-      endTime: isValidTime(parsed.endTime) ? parsed.endTime : '12:00',
+      endTime: isValidTime(parsed.endTime) ? parsed.endTime : '10:00',
       lastCheckedDate: typeof parsed.lastCheckedDate === 'string' ? parsed.lastCheckedDate : undefined,
       accountSchedules:
         typeof parsed.accountSchedules === 'object' && parsed.accountSchedules !== null

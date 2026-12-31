@@ -70,6 +70,7 @@ import {
 import { CodexSshSyncSettingsControl } from './codex/CodexSshSyncSettingsControl';
 import { AntigravitySshSyncSettingsControl } from './AntigravitySshSyncSettingsControl';
 import { WorkbuddySshSyncSettingsControl } from './WorkbuddySshSyncSettingsControl';
+import { WorkbuddyAutoCheckinQuickControl } from './WorkbuddyAutoCheckinQuickControl';
 import { CodexContextManagementControl } from './codex/CodexContextManagementControl';
 import { getCodexExperimentalModelErrorMessage } from '../utils/codexExperimentalModel';
 import { CodexExperimentalModelEditor } from './codex/CodexExperimentalModelEditor';
@@ -2626,6 +2627,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                   {t('settings.general.workbuddyShareSessionsOnSwitchDesc')}
                 </div>
                 <WorkbuddySshSyncSettingsControl variant="quick" platform={type} />
+                <WorkbuddyAutoCheckinQuickControl platform={type} />
               </div>
             )}
 

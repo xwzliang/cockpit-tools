@@ -59,7 +59,7 @@ export function WorkbuddyAutoCheckinConfigModal({
   const [activeTab, setActiveTab] = useState<'settings' | 'history'>('settings');
   const [enabled, setEnabled] = useState(config.enabled);
   const [startTime, setStartTime] = useState(config.startTime || '06:00');
-  const [endTime, setEndTime] = useState(config.endTime || '12:00');
+  const [endTime, setEndTime] = useState(config.endTime || '10:00');
   const [error, setError] = useState<string | null>(null);
 
   const [logs, setLogs] = useState<WorkbuddyAutoCheckinLogRecord[]>([]);
